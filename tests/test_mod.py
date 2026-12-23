@@ -28,6 +28,7 @@ class PaleDragon(unittest.TestCase):
     def test_two_shot_ammo(self):
         data = self.assets[g.MOD+"/Mod_ExtraWeaponTable"]["rows"][g.ROW]
         self.assertEqual((data["Ammo"],data["DefaultMagSize"]),("ShotgunAmmo",2))
+        self.assertEqual(data["Icon"],g.HUD_SPRITE)   # score screen picture
 
     def test_classes_are_independent(self):
         for path,parent in [(g.WEAPON,g.GUN),(g.ITEM,g.PICKUP)]:
@@ -44,6 +45,13 @@ class PaleDragon(unittest.TestCase):
         parent = next(n for n in switch["graph"]["nodes"] if n["kind"]=="call_parent")
         self.assertEqual(parent["in"]["visible"],"true")
         self.assertEqual(parent["function"],g.SHOW)
+
+    def test_hud_icon_is_our_sprite(self):
+        f = next(f for f in self.assets[g.WEAPON]["functions"] if f["name"]==g.ICON_FN)
+        self.assertTrue(f["override"] and f["pure"])
+        self.assertEqual(f["graph"]["nodes"][0]["in"]["WeaponIcon"],g.HUD_SPRITE)
+        stub = {f["name"] for f in self.assets[g.P_WEAPON]["functions"]}
+        self.assertIn(g.ICON_FN,stub)
 
     def test_twice_the_shotgun(self):
         funcs = {f["name"]:f for f in self.assets[g.WEAPON]["functions"]}
@@ -65,3 +73,94 @@ class PaleDragon(unittest.TestCase):
         self.assertGreater(y,40)
         self.assertAlmostEqual(x,0)
         self.assertEqual(z,design.SOCKETS["Muzzle"][2])
+
+    def test_mod_page(self):
+        sys.path.insert(0, os.path.join(os.environ["ALTUI_DEV"], "assets", "gen"))
+        import modui as mu
+        e = self.assets[g.MOD + "/" + mu.ENTRIES_TABLE]["rows"]
+        self.assertEqual(e, {"PD_Skins": {"Caption": "Pale Dragon", "Actor": g.classname(g.SETTINGS), "Order": 0}})
+        rows = self.assets[g.MOD + "/" + mu.FIELDS_TABLE]["rows"]
+        self.assertEqual(list(rows), ["PD_Skin", "PD_Light"])
+        f = rows["PD_Skin"]
+        self.assertEqual((f["Entry"], f["Key"], f["Type"], f["Label"]), ("PD_Skins", g.ROW, "WeaponSkin", "Skin"))
+        self.assertEqual(f["PicDefault"], g.tex("Original", "Tile"))
+        t = rows["PD_Light"]
+        self.assertEqual((t["Entry"], t["Key"], t["Type"], t["Label"]), ("PD_Skins", g.LIGHT_KEY, "Toggle", "Weapon light"))
+        self.assertGreater(t["Order"], f["Order"])
+        loader = self.assets[g.MOD + "/TKA_BlueprintLoader"]
+        self.assertEqual(loader["rows"], {"PaleDragon": {"Actor Class": g.classname(g.SETTINGS)}})
+
+    def test_settings_actor(self):
+        sys.path.insert(0, os.path.join(os.environ["ALTUI_DEV"], "assets", "gen"))
+        import modui as mu
+        order = [e["path"] for e in g.build()]
+        full = len(order) - 1 - order[::-1].index(g.SETTINGS)
+        bp = g.build()[full]
+        self.assertEqual(bp["interfaces"], [mu.INTERFACE])
+        self.assertEqual([(v["name"], v["type"], v.get("default")) for v in bp["variables"]], [(g.LIGHT_VAR, "bool", "true")])   # default on
+        self.assertEqual({f["name"] for f in bp["functions"]}, {mu.GET_VALUE, "Save", "Push"})
+        ev = bp["event_graph"]["nodes"]
+        self.assertIn(mu.ON_CHANGED, [n.get("name") for n in ev if n["kind"] == "event"])
+        self.assertIn(g.LIGHT_KEY, [n.get("in", {}).get("B") for n in ev])
+        sg = self.assets[g.SG]
+        self.assertEqual([(v["name"], v.get("default")) for v in sg["variables"]], [(g.LIGHT_VAR, "true")])
+        # classes before the tables that name them; the full settings actor after the gun's first pass (it calls PD Apply Light)
+        self.assertLess(full, order.index(g.MOD + "/AltUI_Entries"))
+        self.assertLess(order.index(g.WEAPON), full)
+        push = next(f for f in bp["functions"] if f["name"] == "Push")
+        self.assertIn(g.APPLY, [n.get("function") for n in push["graph"]["nodes"]])
+
+    def test_weapon_light_overrides(self):
+        funcs = {f["name"]: f for f in self.assets[g.WEAPON]["functions"]}
+        for name in (g.HAS, g.TRY, g.SETVIS):
+            self.assertTrue(funcs[name]["override"], name)
+        self.assertTrue(funcs[g.HAS]["pure"] and funcs[g.LIGHT_ON]["pure"])
+        self.assertEqual([p["name"] for p in funcs[g.TRY]["inputs"]], ["power on", "sound"])
+        self.assertEqual([p["name"] for p in funcs[g.TRY]["outputs"]], ["successed"])
+        self.assertEqual([p["name"] for p in funcs[g.HAS]["outputs"]], ["yes"])
+        for name in (g.TRY, g.SETVIS):   # the game's version still runs (light on; Set Visible always first)
+            parents = [n for n in funcs[name]["graph"]["nodes"] if n["kind"] == "call_parent"]
+            self.assertEqual([(n["function"], n["class"]) for n in parents], [(name, g.P_WEAPON)])
+        self.assertEqual(funcs[g.SETVIS]["graph"]["exec"][0][:2], ["entry", "sup"])
+        apply = funcs[g.APPLY]["graph"]["nodes"]
+        calls = [(n.get("class"), n.get("function")) for n in apply if n["kind"] == "call"]
+        self.assertIn((g.FLASH, g.SETVIS), calls)   # the lamp's own Set Visible: hidden + powered off, never destroyed
+        self.assertNotIn("K2_DestroyActor", [c[1] for c in calls])
+        stub = {f["name"] for f in self.assets[g.P_WEAPON]["functions"]}
+        self.assertTrue({g.HAS, g.TRY, g.ISVIS} <= stub)
+        self.assertIn("Flashlight", [v["name"] for v in self.assets[g.P_WEAPON]["variables"]])
+
+    def test_exec_nodes_are_wired(self):
+        # these are exec nodes in BPGen: left out of every chain they are pruned and read as default (PD Light On, 2026-12-23)
+        impure = {"GetActorOfClass", "GetAllActorsOfClass", "DoesSaveGameExist", "LoadGameFromSlot", "CreateSaveGameObject", "SaveGameToSlot"}
+        for e in g.build():
+            graphs = [f.get("graph") for f in e.get("functions", [])] + [e.get("event_graph")]
+            for gr in filter(None, graphs):
+                wired = {i.split(":")[0] for c in gr["exec"] for i in c}
+                for n in gr["nodes"]:
+                    if n.get("function") in impure:
+                        self.assertIn(n["id"], wired, (e["path"], n["function"]))
+
+    def test_one_primary_return_per_graph(self):
+        # BPGen: a second "return" merges into the first (the last default wins); extra exits are "return_new"
+        for e in g.build():
+            for f in e.get("functions", []):
+                kinds = [n["kind"] for n in f.get("graph", {}).get("nodes", [])]
+                self.assertLessEqual(kinds.count("return"), 1, (e["path"], f["name"]))
+
+    def test_skin_table(self):
+        sys.path.insert(0, os.path.join(os.environ["ALTUI_DEV"], "scripts"))
+        import weapon_skins as ws, skins
+        t = self.assets[g.MOD + "/" + ws.TABLE_NAME]
+        self.assertEqual(t["row_struct"], ws.STRUCT_PATH)
+        ids = [s["id"] for s in skins.SKINS if s["id"] != "Original"]
+        self.assertEqual(list(t["rows"]), ["PD_" + i for i in ids])
+        for s in skins.SKINS[1:]:
+            row = t["rows"]["PD_" + s["id"]]
+            self.assertEqual((row["Weapon"], row["Caption"]), (g.ROW, s["caption"]))
+            for member, suffix in (("MainTex", "D"), ("NormalTex", "N"), ("MetallicTex", "M"), ("Icon", "Tile")):
+                self.assertEqual(row[member], g.tex(s["id"], suffix))
+        # one pak = one mod: every asset in /Game/Mod/PaleDragon/, a single TKA_Mod_Table
+        self.assertTrue(all(p.startswith(g.MOD + "/") for p in self.assets if p.startswith("/Game/Mod/")), list(self.assets))
+        self.assertEqual([p for p in self.assets if p.endswith("/TKA_Mod_Table")], [g.MOD + "/TKA_Mod_Table"])
+        self.assertTrue(all(g.tex(s["id"], "D").startswith(g.MOD + "/") for s in skins.SKINS))
