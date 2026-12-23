@@ -1,13 +1,15 @@
-"""Run in the Unreal editor. Import only Pale Dragon's own geometry and icon."""
+"""Run in the Unreal editor. Import only Pale Dragon's own geometry, icons and skin textures."""
 import os, sys, unreal
 W = os.environ["PALEDRAGON_DEV"]
 sys.path.insert(0, os.path.join(W,"assets"))
-from design import PALETTE, SOCKETS, game_space
+from design import SOCKETS, SOCKET_ROT, game_space
+import skins
 ROOT = "/Game/Mod/PaleDragon"
 AT = unreal.AssetToolsHelpers.get_asset_tools()
 MEL = unreal.MaterialEditingLibrary
 EAL = unreal.EditorAssetLibrary
 P = unreal.MaterialProperty
+TS = unreal.TextureCompressionSettings
 
 
 def task(path, name, opts=None):
@@ -19,20 +21,33 @@ def task(path, name, opts=None):
     return t
 
 
-def material(name):
-    rgb,metal,rough = PALETTE[name]
-    m = AT.create_asset("M_PD_"+name,ROOT,unreal.Material,unreal.MaterialFactoryNew())
+def tex_task(sid, suffix):
+    return task(os.path.join("skins", sid, "T_PD_%s_%s.png" % (sid, suffix)), "T_PD_%s_%s" % (sid, suffix))
+
+
+def skin_material():
+    """M_PD_Skin: what AltUI's skins set (MainTex, NormalTex, MetallicTex on slot 0); defaults = Original.
+    MetallicTex: R AO, G roughness, B metal, A glow mask (emissive = MainTex * A * GlowStrength)."""
+    m = AT.create_asset("M_PD_Skin", ROOT, unreal.Material, unreal.MaterialFactoryNew())
     m.set_editor_property("used_with_static_lighting", False)
-    c = MEL.create_material_expression(m,unreal.MaterialExpressionConstant3Vector,-450,0)
-    c.set_editor_property("constant",unreal.LinearColor(*rgb,1))
-    assert MEL.connect_material_property(c,"",P.MP_BASE_COLOR)
-    for y,prop,value in [(200,P.MP_METALLIC,metal),(350,P.MP_ROUGHNESS,rough)]:
-        node = MEL.create_material_expression(m,unreal.MaterialExpressionConstant,-450,y)
-        node.set_editor_property("r",value)
-        assert MEL.connect_material_property(node,"",prop)
-    MEL.recompile_material(m)
-    assert EAL.save_loaded_asset(m)
-    return m
+    def param(name, suffix, sampler, y):
+        e = MEL.create_material_expression(m, unreal.MaterialExpressionTextureSampleParameter2D, -700, y)
+        e.set_editor_property("parameter_name", name); e.set_editor_property("sampler_type", sampler)
+        e.set_editor_property("texture", EAL.load_asset("%s/T_PD_Original_%s" % (ROOT, suffix))); return e
+    ST = unreal.MaterialSamplerType
+    d = param("MainTex", "D", ST.SAMPLERTYPE_COLOR, 0); n = param("NormalTex", "N", ST.SAMPLERTYPE_NORMAL, 300)
+    o = param("MetallicTex", "M", ST.SAMPLERTYPE_MASKS, 600)
+    for node, pin, prop in ((d, "RGB", P.MP_BASE_COLOR), (n, "RGB", P.MP_NORMAL), (o, "R", P.MP_AMBIENT_OCCLUSION),
+                            (o, "G", P.MP_ROUGHNESS), (o, "B", P.MP_METALLIC)):
+        assert MEL.connect_material_property(node, pin, prop), prop
+    g = MEL.create_material_expression(m, unreal.MaterialExpressionScalarParameter, -700, 900)
+    g.set_editor_property("parameter_name", "GlowStrength"); g.set_editor_property("default_value", 6.0)
+    m1 = MEL.create_material_expression(m, unreal.MaterialExpressionMultiply, -350, 700)
+    m2 = MEL.create_material_expression(m, unreal.MaterialExpressionMultiply, -200, 750)
+    assert MEL.connect_material_expressions(d, "RGB", m1, "A") and MEL.connect_material_expressions(o, "A", m1, "B")
+    assert MEL.connect_material_expressions(m1, "", m2, "A") and MEL.connect_material_expressions(g, "", m2, "B")
+    assert MEL.connect_material_property(m2, "", P.MP_EMISSIVE_COLOR)
+    MEL.recompile_material(m); assert EAL.save_loaded_asset(m); return m
 
 
 ui = unreal.FbxImportUI()
@@ -43,22 +58,43 @@ d.set_editor_property("auto_generate_collision", True)
 d.set_editor_property("generate_lightmap_u_vs", False)
 d.set_editor_property("combine_meshes", True)
 d.set_editor_property("normal_import_method",unreal.FBXNormalImportMethod.FBXNIM_IMPORT_NORMALS)
-AT.import_asset_tasks([task("PaleDragon.fbx","SM_PaleDragon",ui),task("Icon.png","T_PD_Icon")])
-icon = EAL.load_asset(ROOT+"/T_PD_Icon")
-icon.set_editor_property("compression_settings",unreal.TextureCompressionSettings.TC_EDITOR_ICON)
-icon.set_editor_property("lod_group",unreal.TextureGroup.TEXTUREGROUP_UI)
-icon.set_editor_property("never_stream",True)
-assert EAL.save_loaded_asset(icon,only_if_is_dirty=False)
+HUD_W, HUD_H = 266, 80   # the game's weapon sprites (icon_hk416 266 x 80)
+AT.import_asset_tasks([task("PaleDragon.fbx","SM_PaleDragon",ui),task("Icon.png","T_PD_Icon"),task("T_PD_Hud.png","T_PD_Hud")]
+                      + [tex_task(s["id"], x) for s in skins.SKINS for x in ("D","N","M","Tile")])
+for s in skins.SKINS:
+    for suffix, comp, srgb in (("D", TS.TC_DEFAULT, True), ("N", TS.TC_NORMALMAP, False), ("M", TS.TC_MASKS, False), ("Tile", TS.TC_EDITOR_ICON, True)):
+        t = EAL.load_asset("%s/T_PD_%s_%s" % (ROOT, s["id"], suffix)); assert t, (s["id"], suffix)
+        t.set_editor_property("compression_settings", comp); t.set_editor_property("srgb", srgb)
+        if suffix == "Tile":
+            t.set_editor_property("lod_group", unreal.TextureGroup.TEXTUREGROUP_UI); t.set_editor_property("never_stream", True)
+        assert EAL.save_loaded_asset(t, only_if_is_dirty=False)
+for name in ("T_PD_Icon","T_PD_Hud"):
+    icon = EAL.load_asset(ROOT+"/"+name)
+    icon.set_editor_property("compression_settings",unreal.TextureCompressionSettings.TC_EDITOR_ICON)
+    icon.set_editor_property("lod_group",unreal.TextureGroup.TEXTUREGROUP_UI)
+    icon.set_editor_property("never_stream",True)
+    if name=="T_PD_Hud":
+        icon.set_editor_property("mip_gen_settings",unreal.TextureMipGenSettings.TMGS_NO_MIPMAPS)
+    assert EAL.save_loaded_asset(icon,only_if_is_dirty=False)
+# HUD weapon sprite (Get Weapon Icon): the whole T_PD_Hud as one PaperSprite. PaperSpriteFactory's InitialTexture is not
+# exposed to Python: an empty sprite, then its own properties (each set rebakes the render data)
+sprite = AT.create_asset("SP_PD_Hud",ROOT,unreal.PaperSprite,unreal.PaperSpriteFactory())
+assert sprite, "PaperSprite not created"
+sprite.set_editor_property("source_texture",EAL.load_asset(ROOT+"/T_PD_Hud"))
+sprite.set_editor_property("source_uv",unreal.Vector2D(0,0))
+sprite.set_editor_property("source_dimension",unreal.Vector2D(HUD_W,HUD_H))
+sprite.set_editor_property("pixels_per_unreal_unit",1.0)
+assert EAL.save_loaded_asset(sprite,only_if_is_dirty=False)
 mesh = EAL.load_asset(ROOT+"/SM_PaleDragon")
-names = [str(m.material_slot_name) for m in mesh.static_materials]
+names = [str(x.material_slot_name) for x in mesh.static_materials]
 unreal.log_warning("EDTEST slots %s" % names)
-assert set(names)==set(PALETTE)
-for i,name in enumerate(names):
-    mesh.set_material(i,material(name))
+assert names == ["Skin"], names
+mesh.set_material(0, skin_material())
 for name,point in SOCKETS.items():
     socket = unreal.StaticMeshSocket(mesh)
     socket.set_editor_property("socket_name",name)
     socket.set_editor_property("relative_location",unreal.Vector(*game_space(point)))
+    socket.set_editor_property("relative_rotation",unreal.Rotator(pitch=SOCKET_ROT.get(name,(0,0,0))[0],yaw=SOCKET_ROT.get(name,(0,0,0))[1],roll=SOCKET_ROT.get(name,(0,0,0))[2]))
     mesh.add_socket(socket)
 assert EAL.save_loaded_asset(mesh)
 unreal.log_warning("EDTEST PASS PaleDragon")

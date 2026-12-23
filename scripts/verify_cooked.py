@@ -1,19 +1,52 @@
 """Check the packed mod in isolation, including the absence of replacement assets."""
-import os, sys, tempfile, subprocess
+import os, sys, json, tempfile, subprocess
 from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 tools = Path(os.environ["ALTUI_DEV"])/"scripts"
 sys.path[:0] = [str(tools),str(root/"assets"),str(root/"assets/gen")]
-from design import PALETTE, SOCKETS, game_space
-from gen_paledragon import ROW, GUN, PICKUP, WEAPON, ITEM
+from design import SOCKETS, SOCKET_ROT, game_space
+from gen_paledragon import ROW, GUN, PICKUP, WEAPON, ITEM, SETTINGS, SG, LIGHT_KEY, skin_row
 from uasset_props import dump, read_summary
 
 
 def verify(folder):
-    expected = {"TKA_Mod_Table","Mod_ExtraItemTable","Mod_ExtraWeaponTable","SM_PaleDragon",
-                "T_PD_Icon",Path(WEAPON).name,Path(ITEM).name} | {"M_PD_"+m for m in PALETTE}
-    found = {f.stem for f in folder.rglob("*") if f.is_file()}
+    import skins
+    # a pak with one folder mounts at that folder, so the files come out flat
+    gun = folder if (folder/"TKA_Mod_Table.uasset").exists() else next(p for p in folder.rglob("PaleDragon") if p.is_dir())
+    expected = {"TKA_Mod_Table","Mod_ExtraItemTable","Mod_ExtraWeaponTable","Mod_WeaponSkin","AltUI_Entries","AltUI_Fields","SM_PaleDragon","M_PD_Skin",
+                "T_PD_Icon","T_PD_Hud","SP_PD_Hud",Path(WEAPON).name,Path(ITEM).name,
+                Path(SETTINGS).name,Path(SG).name,"TKA_BlueprintLoader"} \
+               | {"T_PD_%s_%s" % (s["id"], x) for s in skins.SKINS for x in ("D","N","M","Tile")}
+    found = {f.stem for f in gun.iterdir() if f.is_file()}
     assert found == expected, found ^ expected
+    others = [s["id"] for s in skins.SKINS if s["id"] != "Original"]
+    for stem in ["T_PD_%s_D" % s["id"] for s in skins.SKINS]:
+        base = gun / stem
+        big = sum(p.stat().st_size for p in base.parent.glob(stem + ".u*"))
+        assert big > 2_000_000, (stem, big)      # a 2048² BC1 with mips is ~2.8 MB; 1024² would be ~0.7 MB (M is 1024² on purpose)
+    frows = dump(str(gun/"AltUI_Fields.uasset"))["AltUI_Fields"]["rows"]
+    assert set(frows) == {"PD_Skin", "PD_Light"}, list(frows)
+    field = {k.split("_")[0]: v for k, v in frows["PD_Skin"].items()}
+    assert field["Type"] == "WeaponSkin", field
+    light = {k.split("_")[0]: v for k, v in frows["PD_Light"].items()}
+    assert light["Type"] == "Toggle" and light["Key"] == LIGHT_KEY and light["Order"] > field["Order"], light
+    erow = json.dumps(dump(str(gun/"AltUI_Entries.uasset"))["AltUI_Entries"]["rows"], default=str)
+    assert Path(SETTINGS).name + "_C" in erow, erow          # the entry's Actor
+    lrow = json.dumps(dump(str(gun/"TKA_BlueprintLoader.uasset")), default=str)
+    assert Path(SETTINGS).name + "_C" in lrow, "loader row does not name BP_PD_Settings"
+    _, snames, simports, sexports, _ = read_summary(str(gun/(Path(SETTINGS).name+".uasset")))
+    assert "BPI_AltUIMod_C" in {i[3] for i in simports}, "BP_PD_Settings without BPI_AltUIMod"
+    assert {"Get AltUI Value", "Save", "Push"} <= {e[0] for e in sexports}, [e[0] for e in sexports]
+    assert "PD Apply Light" in snames and LIGHT_KEY in snames
+    rows = dump(str(gun/"Mod_WeaponSkin.uasset"))["Mod_WeaponSkin"]["rows"]
+    assert list(rows) == [skin_row(i) for i in others], list(rows)
+    for i in others:
+        r = {k.split("_")[0]: v for k, v in rows[skin_row(i)].items()}
+        assert r["Weapon"] == ROW and r["MainTex"] == "import:T_PD_%s_D (Texture2D)" % i, r
+        assert r["Icon"] == "import:T_PD_%s_Tile (Texture2D)" % i, r
+    _, mnames, _, _, _ = read_summary(str(gun/"M_PD_Skin.uasset"))
+    assert {"MainTex","NormalTex","MetallicTex","GlowStrength"} <= set(mnames), "M_PD_Skin parameters"
+    folder = gun
 
     def row(table):
         rows = dump(str(folder/(table+".uasset")))[table]["rows"]
@@ -25,6 +58,7 @@ def verify(folder):
     assert item["Caption"]["text"]=="Pale Dragon",item
     assert item["Flag"]==2 and item["UnequipWeapon"] and item["DefaultShortcutGroup"]==0,item
     assert item["Icon"]=="import:T_PD_Icon (Texture2D)"
+    assert gun["Icon"]=="import:SP_PD_Hud (PaperSprite)",gun   # score screen (StatisticRow_Weapon) reads it
     assert gun["Ammo"]=="ShotgunAmmo" and gun["DefaultMagSize"]==2 and gun["Flag"]==1,gun
     for field, asset, parent in [("ActorClass",ITEM,PICKUP),("InteractiveClass",WEAPON,GUN)]:
         name = Path(asset).name
@@ -36,24 +70,42 @@ def verify(folder):
         assert "SM_PaleDragon" in {i[3] for i in imports}
         assert ROW in names
         if asset==WEAPON:
-            assert {"Get Weapon Name","show static mesh","Reset Default Attributes","Create Ballistic"} <= {e[0] for e in exports}
+            assert {"Get Weapon Name","Get Weapon Icon","show static mesh","Reset Default Attributes","Create Ballistic",
+                    "Has Flashlight","Try to Switch Flashlight Power","Set Visible","PD Light On","PD Apply Light"} <= {e[0] for e in exports}
             # The parent calls must reach the shotgun's pellets, not the single bullet of Weapon_Gun_Base.
             owner = {i[3]:imports[-i[2]-1][3] for i in imports if i[1]=="Function"}
             assert owner["Create Ballistic"]=="Weapon_Shotgun_C",owner
             assert owner["Reset Default Attributes"]=="Weapon_Gun_Base_C",owner
+            # the weapon light: the game's versions on Weapon_Base, the game's lamp class (Flashlight_C) and BP_PD_Settings
+            pairs = {(i[3],imports[-i[2]-1][3]) for i in imports if i[1]=="Function"}
+            assert {("Set Visible","Weapon_Base_C"),("Try to Switch Flashlight Power","Weapon_Base_C")} <= pairs,sorted(pairs)
+            assert {"Flashlight","Switch Power","Is Power On","PDLitWhenOff","GetActorOfClass"} <= set(names), "weapon light names"   # calls on the lamp go by name
+            assert Path(SETTINGS).name+"_C" in {i[3] for i in imports}, "weapon light without BP_PD_Settings"
+            assert "SP_PD_Hud" in {i[3] for i in imports}, "Get Weapon Icon without our sprite"
     data = dump(str(folder/"SM_PaleDragon.uasset"))
     assert data["BodySetup_0"]["props"].get("AggGeom")
     props = data["SM_PaleDragon"]["props"]
     mats = {v["MaterialInterface"].split()[0].split(":")[-1] for v in props["StaticMaterials"]}
-    assert mats=={"M_PD_"+m for m in PALETTE},mats
+    assert mats=={"M_PD_Skin"},mats
     sockets = {v["props"]["SocketName"]:v["props"]["RelativeLocation"] for v in data.values()
                if "SocketName" in v["props"]}
     for name,pt in SOCKETS.items():
         assert all(abs(sockets[name].get(k,0)-v)<.01 for k,v in zip("xyz",game_space(pt))),(name,sockets[name])
-    print("Pale Dragon verified",len(expected),"assets")
+    turns = {v["props"]["SocketName"]:v["props"].get("RelativeRotation",{}) for v in data.values() if "SocketName" in v["props"]}
+    for name,(p,y,r) in SOCKET_ROT.items():   # as the game's SM_Shotgun: the flashlight snaps to this socket
+        got = tuple(round(turns[name].get(k,0)) % 360 for k in ("pitch","yaw","roll"))
+        assert got==(p%360,y%360,r%360),(name,got)
+    sprite = dump(str(folder/"SP_PD_Hud.uasset"))["SP_PD_Hud"]["props"]
+    assert sprite.get("BakedSourceDimension")=={"x":266.0,"y":80.0},sprite.get("BakedSourceDimension")
+    print("Pale Dragon verified",len(expected),"assets,",len(rows),"skin rows")
 
 
 if __name__=="__main__":
+    from pak11_extract import Pak
+    pak = Pak(sys.argv[1])
+    # one pak = one mod = one folder: the game reads only /Game/Mod/<pak name>/TKA_Mod_Table
+    outside = [f for f in ((pak.mount + f).replace("//", "/") for f in pak.files) if "/Content/Mod/PaleDragon/" not in f]
+    assert not outside, outside[:5]
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([sys.executable,str(tools/"pak11_extract.py"),sys.argv[1],tmp,"."],
                        check=True,stdout=subprocess.DEVNULL)

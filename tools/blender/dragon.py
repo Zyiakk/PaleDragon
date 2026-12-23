@@ -10,15 +10,19 @@ out=root+'/build'
 os.makedirs(out,exist_ok=True)
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc=bpy.context.scene
-verts,faces,slots,smooth=[],[],[],[]
+verts,faces,slots,smooth,in_dragon=[],[],[],[],[]
+DRAGON=[False]   # True while dragon() builds: its faces are baked into build/maps/dragon.npy
 white,silver,ivory,steel,black,gold,jade=range(7)
 
 def face(indices,mat,soft=True):
     faces.append(indices)
+    in_dragon.append(DRAGON[0])
     slots.append(mat)
     smooth.append(soft)
 
 def loft(rings,mat,cap=True):
+    """Rings counter-clockwise seen from the loft direction: faces point outward. mat: one zone or one per segment."""
+    mats=mat if isinstance(mat,list) else [mat]*(len(rings)-1)
     n=len(rings[0])
     offset=len(verts)
     for i,ring in enumerate(rings):
@@ -27,10 +31,10 @@ def loft(rings,mat,cap=True):
         for j in range(n):
             a=offset+(i-1)*n+j
             b=offset+(i-1)*n+(j+1)%n
-            face((a,b,b+n,a+n),mat)
+            face((a,b,b+n,a+n),mats[i-1])
     if cap:
-        face(list(reversed(range(offset,offset+n))),mat,False)
-        face(list(range(len(verts)-n,len(verts))),mat,False)
+        face(list(reversed(range(offset,offset+n))),mats[0],False)
+        face(list(range(len(verts)-n,len(verts))),mats[-1],False)
 
 def body(rows,mat,shape=.48,y=0,n=24):
     def power(x): return math.copysign(abs(x)**shape,x)
@@ -72,12 +76,12 @@ tube([(3.7,0,.37),(3.25,0,-.55),(3.35,0,-1.32),(4.04,0,-1.82)],[.33,.24,.16,.09]
 # Matched barrels with a raked silver lip, inset dark bore and bridge.
 for s in (-1,1):
     y=s*1.52
-    def rings(profile,mat):
+    def rings(profile,mat,cap=False):
         loft([[(x+rake*sin(t),y+r*cos(t),4.72+r*sin(t)) for t in [2*pi*j/40 for j in range(40)]]
-              for x,r,rake in profile],mat,False)
+              for x,r,rake in profile],mat,cap)
+    # one closed solid per barrel (silver outside and lip, dark bore): it hides what is buried in it (check_and_drop_hidden)
     rings([(13.5,1.52,0),(16,1.51,0),(39,1.4,0),(45.5,1.41,.4),(46.8,1.46,.64),
-           (47,1.42,.65),(47,1.1,.51),(46.82,1.05,.48)],silver)
-    rings([(46.82,1.05,.48),(43,1.04,0),(42.99,.001,0)],black)
+           (47,1.42,.65),(47,1.1,.51),(46.82,1.05,.48),(43,1.04,0),(42.99,.001,0)],[silver]*7+[black]*2,True)
     for x in (14.2,15,44.5):
         rings([(x,1.43,0),(x+.08,1.54,0),(x+.32,1.54,0),(x+.4,1.43,0)],gold if x==15 else steel)
 body([(14,5.8,.45,.37),(44.8,5.81,.36,.33),(46.7,5.8,.29,.31)],steel)
@@ -89,35 +93,74 @@ body([(13.5,1.98,2.52,1.66),(15,2.08,2.78,1.87),(23,2.15,2.7,1.72),
 # Relief dragons face the muzzles. Dark recessed outline, ivory spine,
 # raised scallops, backward horns, split jaw, whiskers and jade cabochons.
 def dragon(side,x0,z0,k,depth):
+    DRAGON[0]=True
+    try: _dragon(side,x0,z0,k,depth)
+    finally: DRAGON[0]=False
+NECK_CHEV=1
+def _dragon(side,x0,z0,k,depth):
     def p(x,z,h=0):
         return (x0+x*k,side*(depth(x)+h*k),z0+z*k)
     def line(path,width,mat=ivory,h=.16):
         tube([p(x,z,h) for x,z in path],[v*k for v in width] if isinstance(width,list) else width*k,mat)
     spine=[(i*.25,1.44*sin(i*.25*.565-1.6)*(1-.022*i*.25)) for i in range(53)]
     widths=[.04+.57*sin(pi*.64*i/52) for i in range(53)]
-    line(spine,[v+.125 for v in widths],steel,-.055)
-    line(spine,widths,ivory,.085)
+    # neck: the spine sweeps on in a curve (quadratic Bezier, tangent-continuous) under the cheek into the lower jaw,
+    # tapering; the dark edge-shadow tube follows it, so no cut end shows between body and head
+    (ax,az),(bx,bz)=spine[-1],(14.3,-.05)
+    slope=(spine[-1][1]-spine[-2][1])/.25
+    cx=ax+(bz-az)/slope; neck=[]
+    for t in (.2,.4,.6,.8,1):
+        neck.append(((1-t)**2*ax+2*t*(1-t)*cx+t*t*bx,(1-t)**2*az+2*t*(1-t)*bz+t*t*bz))
+    neck_w=[.53,.49,.44,.38,.31]
+    line(spine+neck,[v+.125 for v in widths]+[v+e for v,e in zip(neck_w,(.12,.1,.07,.03,0))],steel,-.055)
+    line(spine+neck,widths+neck_w,ivory,.085)
+    def chevron(x,z,w,a=0,sc=1):
+        def r(dx,dz): dx*=sc; return (x+dx*cos(a)-dz*sin(a),z+dx*sin(a)+dz*cos(a))
+        line([r(-.57,w*1.86),r(.03,w*.9),r(.36,w*.6)],[.018,.16,.11],gold,.11)
+        line([r(-.15,w*.67),r(.18,0),r(-.14,-w*.63)],.046,gold,w+.075)
     for i in range(6,50,3):
-        x,z=spine[i]; w=widths[i]
-        line([(x-.57,z+w*1.86),(x+.03,z+w*.9),(x+.36,z+w*.6)],[.018,.16,.11],gold,.11)
-        line([(x-.15,z+w*.67),(x+.18,z),(x-.14,z-w*.63)],.046,gold,w+.075)
-    for x,z,sign in [(5.5,1.4,1),(10,-.93,-1)]:
-        line([(x,z),(x+.77,z+sign*.82),(x+1.6,z+sign*.68)],[.36,.24,.15])
-        for a in (-1,0,1):
-            line([(x+1.55,z+sign*.68),(x+2.03,z+sign*(.73+.32*a))],[.145,.01],gold)
+        chevron(*spine[i],widths[i])
+    # onward along the neck curve: one more chevron, one regular step (arc length between the last two body
+    # chevrons, spine[45]..spine[48]) after the last body chevron, rotated to the tangent, scaled to the neck width
+    arc=lambda pts:sum(math.hypot(x2-x1,z2-z1) for (x1,z1),(x2,z2) in zip(pts,pts[1:]))
+    path=spine[48:]+neck; pw=widths[48:]+neck_w; acc=[0]
+    for (x1,z1),(x2,z2) in zip(path,path[1:]): acc.append(acc[-1]+math.hypot(x2-x1,z2-z1))
+    step=arc(spine[45:49])
+    for n in range(1,NECK_CHEV+1):
+        d=n*step; j=max(m for m in range(len(acc)) if acc[m]<=d)
+        if j>=len(path)-1: break
+        u=(d-acc[j])/(acc[j+1]-acc[j])
+        x=path[j][0]+u*(path[j+1][0]-path[j][0]); z=path[j][1]+u*(path[j+1][1]-path[j][1])
+        w=pw[j]+u*(pw[j+1]-pw[j]); a=math.atan2(path[j+1][1]-path[j][1],path[j+1][0]-path[j][0])
+        chevron(x,z,w,a,min(1,w/.5))
+    # Four legs in a walking stride, ivory, four gold claws. Hind pair at the rear third: one reaching forward above
+    # the body, one back below it. Front pair behind the neck: both reach forward (feet and claws ahead of the
+    # shoulder, towards the head), one above the body (clear of the mane), one below it (clear of the beard).
+    for path in [[(4.55,1.1),(4.1,2.3),(5.15,2.82),(5.62,2.8)],
+                 [(5.4,.95),(6.05,-.12),(5.1,-.62),(4.62,-.64)],
+                 [(9.0,-.35),(9.2,.95),(10.15,1.4),(10.6,1.4)],
+                 [(10.5,-1.3),(10.6,-2.2),(11.4,-2.5),(11.8,-2.5)]]:
+        line(path,[.27,.21,.16,.14])
+        (ax,az),(bx,bz)=path[-2],path[-1]
+        a0=math.atan2(bz-az,bx-ax)
+        for a in (-.75,-.25,.25,.75):
+            line([(bx,bz),(bx+.5*cos(a0+a),bz+.5*sin(a0+a)),(bx+.72*cos(a0+a*1.45),bz+.72*sin(a0+a*1.45))],[.13,.075,.01],gold)
     for i in range(4):
         line([(13.85,1.12-i*.28),(12.4,1.44-i*.47),(11.3,2.02-i*.71)],[.46,.32,.018])
     line([(12.85,.1),(13.56,.84),(14.43,1.17),(15.26,.78),(16.52,.62),(16.88,.97)],[.55,.97,.94,.61,.41,.26])
     line([(13.5,.1),(14.95,-.22),(15.88,-.5),(16.44,-.25)],[.55,.3,.2,.04])
     line([(14.06,1.7),(13.14,2.52),(11.71,2.68),(10.47,3.38)],[.33,.21,.115,.008],gold)
-    line([(12.94,2.51),(12.81,3.12),(12.2,3.55)],[.18,.12,.01])
+    line([(13.58,2.13),(13.45,2.86),(12.88,3.32)],[.18,.12,.01])
     line([(15.77,.49),(15.67,.04)],[.15,.006],ivory,.42)
-    line([(16.5,.6),(17.65,.18),(17.85,-.56),(17.14,-1.28),(15.95,-1.48),(15.31,-2.11)],[.105,.09,.08,.063,.045,.009],gold,.38)
+    # chin beard: from the front of the lower jaw, one strand back-down, one forward-down
+    for path in [[(15.85,-.5),(15.6,-1.1),(15.05,-1.65),(14.45,-2.0)],
+                 [(15.95,-.5),(16.18,-1.1),(16.7,-1.6),(17.35,-1.85)]]:
+        line(path,[.14,.11,.065,.008],gold,.38)
     line([(13.5,1.75),(14.24,1.62),(15.09,1.18)],[.1,.24,.04],gold,1.04)
     for x,z,h,r,m in [(14.58,1.08,1.02,.27,black),(14.6,1.1,1.21,.17,jade),(16.54,.9,.51,.1,black)]:
         pearl(*p(x,z,h),r*k,m)
 for s in (-1,1):
-    dragon(s,-28,.96,.93,lambda x:2.08-.033*x)
+    dragon(s,-28,1.95,.93,lambda x:2.08-.033*x)
     dragon(s,3.22,2.87,.52,lambda x:2.44+.034*x)
     for x in (3.45,11.86):
         pearl(x,s*(2.43+.05*x),1.2,.23,silver)
@@ -142,41 +185,173 @@ for name,(color,metal,rough) in PALETTE.items():
 for poly,slot,soft in zip(mesh.polygons,slots,smooth):
     poly.material_index=slot
     poly.use_smooth=soft
+# per-face flag "dragon" (1 = built inside dragon()); bmesh keeps it through the hidden-face removal
+mesh.attributes.new('dragon','FLOAT','FACE').data.foreach_set('value',[float(f) for f in in_dragon])
 mesh.validate()
+import bmesh
+from mathutils.bvhtree import BVHTree
+def pieces_of(bm):
+    """Connected pieces (one per loft) as lists of faces."""
+    seen=set(); out=[]
+    for f0 in bm.faces:
+        if f0.index in seen: continue
+        stack=[f0]; seen.add(f0.index); fs=[]
+        while stack:
+            f=stack.pop(); fs.append(f)
+            for v in f.verts:
+                for g in v.link_faces:
+                    if g.index not in seen: seen.add(g.index); stack.append(g)
+        out.append(fs)
+    return out
+def check_and_drop_hidden(mesh):
+    """Winding guard: every closed piece must enclose positive volume (faces point outward); the open barrel
+    pieces face their bore on purpose. Then delete faces whose front is solid everywhere (inside another closed
+    piece): end caps buried in the receiver, the butt plate rings, embedded tube ends. They can never be seen,
+    only waste texture space and bake black AO."""
+    bm=bmesh.new(); bm.from_mesh(mesh); bm.faces.ensure_lookup_table()
+    parts=pieces_of(bm); closed=[]
+    for fs in parts:
+        edges={e for f in fs for e in f.edges}
+        if not all(len(e.link_faces)==2 for e in edges): continue
+        vs={v for f in fs for v in f.verts}; c=sum((v.co for v in vs),Vector())/len(vs)
+        vol=sum((f.verts[0].co-c).dot((f.verts[i].co-c).cross(f.verts[i+1].co-c)) for f in fs for i in range(1,len(f.verts)-1))
+        assert vol>0, ('inward piece', list(PALETTE)[fs[0].material_index], c)
+        idx={v:i for i,v in enumerate(vs)}
+        tree=BVHTree.FromPolygons([v.co for v in vs],[[idx[v] for v in f.verts] for f in fs])
+        lo=Vector([min(v.co[k] for v in vs) for k in range(3)]); hi=Vector([max(v.co[k] for v in vs) for k in range(3)])
+        closed.append((set(f.index for f in fs),tree,lo,hi))
+    dirs=[Vector(d).normalized() for d in ((.31,.52,.79),(-.67,.23,-.7),(.4,-.88,.25))]
+    def inside(tree,p):
+        votes=0
+        for d in dirs:
+            n=0; o=p.copy()
+            for _ in range(64):
+                loc,_,_,_=tree.ray_cast(o,d)
+                if loc is None: break
+                n+=1; o=loc+d*1e-7
+            votes+=n%2
+        return votes>=2
+    hidden=[]; area={}
+    for f in bm.faces:
+        c=f.calc_center_median()
+        pts=[c]+[v.co+(c-v.co)*.02 for v in f.verts]
+        pts=[p+f.normal*5e-5 for p in pts]                   # just in front of the face
+        def solid(p):
+            return any(lo.x<=p.x<=hi.x and lo.y<=p.y<=hi.y and lo.z<=p.z<=hi.z and f.index not in own and inside(tree,p)
+                       for own,tree,lo,hi in closed)
+        if all(solid(p) for p in pts):
+            hidden.append(f); area[f.material_index]=area.get(f.material_index,0)+f.calc_area()
+    total={}
+    for f in bm.faces: total[f.material_index]=total.get(f.material_index,0)+f.calc_area()
+    for i,name in enumerate(PALETTE):
+        print('HIDDEN %-8s %4d faces  %5.1f %% of the zone surface'%(name,sum(f.material_index==i for f in hidden),100*area.get(i,0)/total[i]))
+    print('WINDING OK',len(closed),'closed pieces outward,',len(parts)-len(closed),'open; hidden faces dropped',len(hidden))
+    bmesh.ops.delete(bm,geom=hidden,context='FACES')
+    bm.to_mesh(mesh); bm.free(); mesh.update()
+check_and_drop_hidden(mesh)
 bpy.context.view_layer.objects.active=obj
 obj.select_set(True)
+from skins import SIZE
+# UVs: smart project, detail zones scaled up, tight concave pack with a margin of ~2.5 texels at 2048 (dilate fills the rest).
+# The big body zones (stock and fore-end lofts, receiver, barrels) at 66 deg: at 90 deg smart_project merged the stock
+# side with faces almost edge-on to the island's projection direction, which collapsed them to lines (texel rows that
+# repeat one position, horizontal streaks in every finish; tests/test_export.py Maps.test_uv_stretch). The small detail
+# zones keep 90 deg (fewer, larger islands, no visible stretch there).
+UNWRAP=((66,{white,silver,steel}),(90,{ivory,black,gold,jade}))
+bpy.ops.object.mode_set(mode='EDIT')
+for angle,zones in UNWRAP:
+    bm=bmesh.from_edit_mesh(mesh)
+    for f in bm.faces: f.select_set(f.material_index in zones)
+    bmesh.update_edit_mesh(mesh)
+    bpy.ops.uv.smart_project(angle_limit=math.radians(angle),island_margin=.0012,area_weight=0.0,correct_aspect=True,scale_to_bounds=False)
+# each smart_project call scaled its own islands to the unit square: one texel density for all islands again
+bpy.ops.mesh.select_all(action='SELECT')
+bpy.ops.uv.average_islands_scale()
+# Detail zones get more texel density: scale their islands up around their own centres (pack_islands keeps relative scale)
+from bpy_extras.bmesh_utils import bmesh_linked_uv_islands
+DENSITY={ivory:2.5,gold:2.0,jade:3.0,black:1.5}
+bm=bmesh.from_edit_mesh(mesh); uvl=bm.loops.layers.uv.active; bm.faces.ensure_lookup_table()
+for isl in bmesh_linked_uv_islands(bm,uvl):
+    k=DENSITY.get(isl[0].material_index)    # zones never share a smart_project island with another zone? take the face majority
+    if k is None: continue
+    loops=[l for f in isl for l in f.loops]
+    cx=sum(l[uvl].uv.x for l in loops)/len(loops); cy=sum(l[uvl].uv.y for l in loops)/len(loops)
+    for l in loops:
+        l[uvl].uv.x=cx+(l[uvl].uv.x-cx)*k; l[uvl].uv.y=cy+(l[uvl].uv.y-cy)*k
+bmesh.update_edit_mesh(mesh)
+bpy.ops.mesh.select_all(action='SELECT')
+bpy.ops.uv.pack_islands(rotate=True,rotate_method='AXIS_ALIGNED',margin_method='FRACTION',margin=.0012,shape_method='CONCAVE')
+# texel density per zone (texels per m2 of surface), printed for the log
+bm=bmesh.from_edit_mesh(mesh); uvl=bm.loops.layers.uv.active
+area3={}; area2={}
+for f in bm.faces:
+    uv=[l[uvl].uv for l in f.loops]
+    a2=abs(sum(uv[i].x*uv[(i+1)%len(uv)].y-uv[(i+1)%len(uv)].x*uv[i].y for i in range(len(uv))))/2
+    area3[f.material_index]=area3.get(f.material_index,0)+f.calc_area(); area2[f.material_index]=area2.get(f.material_index,0)+a2
+for i,name in enumerate(PALETTE):
+    if i in area3: print('DENSITY %-10s uv_area %.4f  surface %.3f m2  texels/m2 %.0f'%(name,area2[i],area3[i],area2[i]*SIZE*SIZE/area3[i]))
+bpy.ops.object.mode_set(mode='OBJECT')
+# Bake the maps the texture generator works from (modelling pose: muzzle along +X), margin 0: tools/finish.dilate fills outside
+sc.render.engine='CYCLES'
+sc.cycles.device='CPU'
+sc.render.bake.margin=0
+# AO only from nearby parts: the world's AO distance (default 10 m) would grey every surface near another part of a 0.8 m gun
+sc.world=bpy.data.worlds.new('Bake'); sc.world.light_settings.distance=.03
+os.makedirs(out+'/maps',exist_ok=True)
+import numpy as np
+img=bpy.data.images.new('Bake',SIZE,SIZE,alpha=True,float_buffer=True)
+img.colorspace_settings.name='Non-Color'
+for m in mesh.materials:
+    m.use_nodes=True
+    t=m.node_tree.nodes.new('ShaderNodeTexImage'); t.image=img; m.node_tree.nodes.active=t
+def emit(build):
+    """Every zone material emits what build(nodes, links, zone index) returns (a socket); the old output is replaced."""
+    for i,m in enumerate(mesh.materials):
+        nt=m.node_tree; o=next(n for n in nt.nodes if n.type=='OUTPUT_MATERIAL')
+        e=nt.nodes.new('ShaderNodeEmission'); nt.links.new(build(nt,i),e.inputs['Color']); nt.links.new(e.outputs[0],o.inputs['Surface'])
+def bake(name,kind='EMIT',channels=3,samples=1):
+    img.pixels.foreach_set(np.zeros(SIZE*SIZE*4,np.float32))
+    sc.cycles.samples=samples
+    bpy.ops.object.bake(type=kind)
+    a=np.empty(SIZE*SIZE*4,np.float32); img.pixels.foreach_get(a); a=a.reshape(SIZE,SIZE,4)[::-1]   # row 0 = top (v=1)
+    np.save(out+'/maps/'+name+'.npy',a[...,0] if channels==1 else a[...,:3])
+def geo(attr):
+    return lambda nt,i: nt.nodes.new('ShaderNodeNewGeometry').outputs[attr]
+def const(f):
+    def b(nt,i):
+        v=nt.nodes.new('ShaderNodeRGB'); v.outputs[0].default_value=(*f(i),1); return v.outputs[0]
+    return b
+emit(const(lambda i:(1,1,1)));           bake('mask',channels=1)
+emit(const(lambda i:((i+.5)/8,)*3));     bake('zone',channels=1)
+emit(geo('Position'));                   bake('pos')
+def attr(name):
+    def b(nt,i):
+        a=nt.nodes.new('ShaderNodeAttribute'); a.attribute_type='GEOMETRY'; a.attribute_name=name; return a.outputs['Fac']
+    return b
+emit(attr('dragon'));                    bake('dragon',channels=1)
+emit(geo('Normal'));                     bake('nrm')
+emit(geo('Pointiness'));                 bake('curv',channels=1)
+bake('ao',kind='AO',channels=1,samples=64)
+# One slot for the game: all faces on material "Skin" (M_PD_Skin in Unreal); the zones stay in the .blend for the previews
+bpy.ops.wm.save_as_mainfile(filepath=out+'/PaleDragon.blend')
+skin=bpy.data.materials.new('Skin')
+mesh.materials.clear(); mesh.materials.append(skin)
+for poly in mesh.polygons: poly.material_index=0
 # Modelled with the muzzle along +X. The game's shotgun points its muzzle along Unreal +Y (Blender -Y),
-# so the exported mesh is turned a quarter to the right. The renders below use the modelling pose.
+# so the exported mesh is turned a quarter to the right.
 TURN=Matrix.Rotation(-pi/2,4,'Z')
 mesh.transform(TURN)
 bpy.ops.export_scene.fbx(filepath=out+'/PaleDragon.fbx',use_selection=True,bake_space_transform=True,
                          bake_anim=False,mesh_smooth_type='FACE',add_leaf_bones=False)
 mesh.transform(TURN.inverted())
 print('PALE DRAGON',len(verts),'vertices',len(faces),'faces')
+# raw side view for the HUD sprite (tools/hud_icon.py makes the white silhouette): muzzle left as in the game's sprites
 sc.render.engine='BLENDER_WORKBENCH'
-sc.display.shading.light='STUDIO'
-sc.display.shading.color_type='MATERIAL'
-sc.display.shading.show_cavity=True
-sc.display.shading.cavity_type='BOTH'
-sc.display.shading.show_specular_highlight=True
-sc.world=bpy.data.worlds.new('Slate')
-sc.world.color=(.026,.041,.065)
-cam=bpy.data.objects.new('Camera',bpy.data.cameras.new('Camera'))
-sc.collection.objects.link(cam)
-sc.camera=cam
-cam.data.type='ORTHO'
+sc.render.film_transparent=True
 sc.render.image_settings.file_format='PNG'
 sc.render.image_settings.color_mode='RGBA'
-def shot(name,direction,width,w,h,angle):
-    v=Vector(direction).normalized()
-    cam.location=Vector((.084,0,.006))+v*2
-    cam.rotation_euler=((-v).to_track_quat('-Z','Y') @ __import__('mathutils').Quaternion((0,0,1),angle)).to_euler()
-    cam.data.ortho_scale=width
-    sc.render.resolution_x=w
-    sc.render.resolution_y=h
-    sc.render.filepath=out+'/'+name+'.png'
-    bpy.ops.render.render(write_still=True)
-shot('Preview',(.47,-1,.39),.825,1440,520,.055)
-shot('Profile',(0,-1,0),.88,1280,300,0)
-sc.render.film_transparent=True
-shot('Icon',(0,1,0),.88,320,224,math.radians(29))
+cam=bpy.data.objects.new('Camera',bpy.data.cameras.new('Camera'))
+sc.collection.objects.link(cam); sc.camera=cam; cam.data.type='ORTHO'
+v=Vector((0,1,0)); cam.location=Vector((.084,0,.006))+v*2; cam.rotation_euler=(-v).to_track_quat('-Z','Y').to_euler()
+cam.data.ortho_scale=.88; sc.render.resolution_x=1064; sc.render.resolution_y=320
+sc.render.filepath=out+'/HudRaw.png'; bpy.ops.render.render(write_still=True)

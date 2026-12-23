@@ -1,8 +1,12 @@
-"""Generate two independent item classes and the AltUI extra weapon tables."""
+"""Generate two independent item classes and the AltUI extra weapon and skin tables (all in /Game/Mod/PaleDragon)."""
 import os, sys
 sys.path.insert(0,os.path.join(os.environ["ALTUI_DEV"],"assets","gen"))
-from bpdsl import (G, blueprint, fn, param, var, datatable, write, E_ACTOR, P_ITEM_S,
+sys.path[:0] = [os.path.join(os.environ["ALTUI_DEV"],"scripts"),os.path.join(os.path.dirname(__file__),"..")]
+import weapon_skins as ws
+import skins
+from bpdsl import (G, blueprint, fn, param, var, datatable, write, E_ACTOR, P_ITEM_S, K_SYS, K_MATH, K_GS,
                    P_WEAPONTBL_S, P_GUN, P_WEAPON, P_PICKABLE, P_PICKABLE_ACTOR)
+import modui as mu
 MOD = "/Game/Mod/PaleDragon"
 ROW = "PD_PaleDragon"
 GUN = "/Game/Project/Actors/Weapons/Weapon_Shotgun"
@@ -11,6 +15,9 @@ WEAPON = MOD+"/Weapon_"+ROW
 ITEM = MOD+"/Item_"+ROW
 MODEL = MOD+"/SM_PaleDragon.SM_PaleDragon"
 ICON = MOD+"/T_PD_Icon.T_PD_Icon"
+HUD_SPRITE = MOD+"/SP_PD_Hud.SP_PD_Hud"   # white silhouette (tools/hud_icon.py) as PaperSprite
+SPRITE = "object:/Script/Paper2D.PaperSprite"
+ICON_FN = "Get Weapon Icon"
 SHOW = "show static mesh"
 VISIBLE = [param("visible","bool")]
 # The game's shotgun: Weapon Damage 1.0, one load = 9 pellets in an 8 degree cone plus a straight
@@ -21,6 +28,21 @@ LOADS = 2
 RESET = "Reset Default Attributes"
 BALLISTIC = "Create Ballistic"
 BALLISTIC_IN = [param("forward","struct:/Script/CoreUObject.Vector"),param("Muzzle Location","struct:/Script/CoreUObject.Vector")]
+# Weapon light (mod page toggle "Weapon light"). Weapon_Base.Init spawns the game's lamp (WeaponLight_C, a Flashlight_C) into
+# the variable Flashlight on "Socket Flashlight" for Jodi; Jodi's "use flashlight" asks the gun Has Flashlight (while aiming) and
+# Try to Switch Flashlight Power (successed: the gun's lamp is used, else her hand flashlight). Signatures as in the game.
+FLASH = "/Game/Project/Actors/Misc/Flashlight"          # the game's Flashlight_C (the kit has an empty stand-in)
+HAS, TRY, SETVIS, ISVIS = "Has Flashlight", "Try to Switch Flashlight Power", "Set Visible", "is visible"
+TRY_IN = [param("power on","bool"),param("sound","bool")]
+TRY_OUT = [param("successed","bool")]
+LIGHT_ON, APPLY = "PD Light On", "PD Apply Light"       # own functions of the gun
+LIT = "PDLitWhenOff"   # the lamp was lit when the setting went off: Jodi still counts it as her light in use
+SETTINGS = MOD+"/BP_PD_Settings"                        # the page's actor (Blueprint Loader), keeps LightOn in SG_PD
+SG = MOD+"/SG_PD"
+SLOT = "PaleDragon"
+LIGHT_KEY = "WeaponLight"
+LIGHT_VAR = "LightOn"
+BPL_STRUCT = "/Game/Mod/TKA_BlueprintLoader/BlueprintToLoad_Struct"   # the Blueprint Loader's row structure (kit stand-in)
 
 
 def classname(path):
@@ -33,6 +55,14 @@ def name_fn():
     g.lit_name("nm",ROW)
     g.link("nm.ReturnValue","return.name")
     return fn("Get Weapon Name",outputs=[param("name","name")],pure=True,graph=g,override=True)
+
+
+def icon_fn():
+    # HUD bottom right (PlayingHud) and the weapon wheel: our white silhouette instead of the shotgun's.
+    g = G()
+    g.n("r","return",inp={"WeaponIcon":HUD_SPRITE})
+    g.chain("entry","r")
+    return fn(ICON_FN,outputs=[param("WeaponIcon",SPRITE)],pure=True,graph=g,override=True)
 
 
 def display(gun):
@@ -75,26 +105,214 @@ def loads_fn():
     return fn(BALLISTIC,inputs=BALLISTIC_IN,graph=g,override=True)
 
 
+def light_on_fn():
+    """PD Light On: the page's setting from the level's BP_PD_Settings; without one (no Blueprint Loader) on, as the game."""
+    g = G()
+    g.call("ga", K_GS, "GetActorOfClass", inp={"ActorClass": classname(SETTINGS)})
+    g.cast("cs", SETTINGS, "@ga.ReturnValue", pure=True)
+    g.call("iv", K_SYS, "IsValid", inp={"Object": "@cs.AsBP_PD_Settings"})
+    g.branch("b", "@iv.ReturnValue")
+    g.get("gl", LIGHT_VAR, cls=SETTINGS); g.link("cs.AsBP_PD_Settings", "gl.self")
+    g.n("r", "return", inp={"on": "@gl." + LIGHT_VAR})
+    g.n("r2", "return_new", inp={"on": "true"})
+    g.chain("entry", "ga", "b"); g.chain("b:then", "r"); g.chain("b:else", "r2")   # GetActorOfClass is an exec node in BPGen
+    return fn(LIGHT_ON, outputs=[param("on","bool")], pure=True, graph=g)
+
+
+def my_light_on(g, id):
+    g.self_(id + "_me"); g.call(id, classname(WEAPON), LIGHT_ON, inp={"self": "@%s_me.self" % id})
+    return "@%s.on" % id
+
+
+def has_fn():
+    """Has Flashlight: the game's IsValid(Flashlight), and only while the setting is on (or the lamp was still lit when it went
+    off, so that Jodi's next key press can switch it off in her books)."""
+    g = G()
+    g.get("gf", "Flashlight"); g.call("iv", K_SYS, "IsValid", inp={"Object": "@gf.Flashlight"})
+    g.get("gw", LIT); g.call("or", K_MATH, "BooleanOR", inp={"A": my_light_on(g, "lo"), "B": "@gw." + LIT})
+    g.call("and", K_MATH, "BooleanAND", inp={"A": "@iv.ReturnValue", "B": "@or.ReturnValue"})
+    g.n("r", "return", inp={"yes": "@and.ReturnValue"})
+    g.chain("entry", "r")
+    return fn(HAS, outputs=[param("yes","bool")], pure=True, graph=g, override=True)
+
+
+def try_fn():
+    """Try to Switch Flashlight Power: the game's while the setting is on. Off: the lamp is already dark and hidden (PD Apply
+    Light); switching off succeeds once if it was lit when the setting went off (Jodi's Using Flashlight goes false), anything
+    else fails, so Jodi takes her hand flashlight as with a gun without lamp."""
+    g = G()
+    g.branch("b", my_light_on(g, "lo"))
+    g.n("sup", "call_parent", function=TRY, cls=P_WEAPON, inp={"power on": "@entry.power on", "sound": "@entry.sound"})
+    g.n("r", "return", inp={"successed": "@sup.successed"})
+    g.call("np", K_MATH, "Not_PreBool", inp={"A": "@entry.power on"})
+    g.get("gw", LIT); g.call("ok", K_MATH, "BooleanAND", inp={"A": "@np.ReturnValue", "B": "@gw." + LIT})
+    g.branch("bo", "@ok.ReturnValue")
+    g.set("c1", LIT, inp={LIT: "false"}); g.n("r1", "return_new", inp={"successed": "true"})
+    g.set("c2", LIT, inp={LIT: "false"}); g.n("r2", "return_new", inp={"successed": "false"})
+    g.chain("entry", "b"); g.chain("b:then", "sup", "r"); g.chain("b:else", "bo")
+    g.chain("bo:then", "c1", "r1"); g.chain("bo:else", "c2", "r2")
+    return fn(TRY, inputs=TRY_IN, outputs=TRY_OUT, graph=g, override=True)
+
+
+def set_visible_fn():
+    """Set Visible: the game's first (it shows or hides the lamp with the gun), then the setting again; holstered forgets LIT."""
+    g = G()
+    g.n("sup", "call_parent", function=SETVIS, cls=P_WEAPON, inp={"visible": "@entry.visible"})
+    g.get("gw", LIT); g.call("and", K_MATH, "BooleanAND", inp={"A": "@gw." + LIT, "B": "@entry.visible"})
+    g.set("sw", LIT, inp={LIT: "@and.ReturnValue"})
+    g.self_("me"); g.call("ap", classname(WEAPON), APPLY, inp={"self": "@me.self"})
+    g.chain("entry", "sup", "sw", "ap")
+    return fn(SETVIS, inputs=VISIBLE, graph=g, override=True)
+
+
+def apply_fn():
+    """PD Apply Light: the setting onto the lamp, at once. Off: remember whether it was lit, then the lamp's own Set Visible(false)
+    (hidden and powered off). On: the lamp's Set Visible with the gun's visibility, relit if it was lit when it went off."""
+    g = G()
+    g.get("gf", "Flashlight"); g.call("iv", K_SYS, "IsValid", inp={"Object": "@gf.Flashlight"}); g.branch("b0", "@iv.ReturnValue")
+    g.branch("b1", my_light_on(g, "lo"))
+    g.self_("me"); g.call("vis", classname(WEAPON), ISVIS, inp={"self": "@me.self"})
+    g.call("fon", FLASH, SETVIS, inp={"self": "@gf.Flashlight", "visiible": "@vis.visible"})
+    g.get("gw", LIT); g.call("rl", K_MATH, "BooleanAND", inp={"A": "@gw." + LIT, "B": "@vis.visible"}); g.branch("b2", "@rl.ReturnValue")
+    g.call("pw", FLASH, "Switch Power", inp={"self": "@gf.Flashlight", "power on": "true", "sound": "false"})
+    g.set("c1", LIT, inp={LIT: "false"}); g.set("c2", LIT, inp={LIT: "false"})
+    g.call("ip", FLASH, "Is Power On", inp={"self": "@gf.Flashlight"})
+    g.get("gw2", LIT); g.call("or", K_MATH, "BooleanOR", inp={"A": "@gw2." + LIT, "B": "@ip.yes"})
+    g.set("sl", LIT, inp={LIT: "@or.ReturnValue"})
+    g.call("foff", FLASH, SETVIS, inp={"self": "@gf.Flashlight", "visiible": "false"})
+    g.chain("entry", "b0"); g.chain("b0:then", "b1")
+    g.chain("b1:then", "fon", "b2"); g.chain("b2:then", "pw", "c1"); g.chain("b2:else", "c2")
+    g.chain("b1:else", "sl", "foff")
+    return fn(APPLY, graph=g)
+
+
+def weapon_light_fns():
+    return [light_on_fn(), has_fn(), try_fn(), set_visible_fn(), apply_fn()]
+
+
+def settings_value_fn():
+    """Get AltUI Value(Key): WeaponLight 1 or 0; anything else 0."""
+    g = G()
+    g.get("gl", LIGHT_VAR); g.call("lf", K_MATH, "SelectFloat", inp={"A": "1.0", "B": "0.0", "bPickA": "@gl." + LIGHT_VAR})
+    g.call("k", K_MATH, "EqualEqual_NameName", inp={"A": "@entry.Key", "B": LIGHT_KEY})
+    g.call("v", K_MATH, "SelectFloat", inp={"A": "@lf.ReturnValue", "B": "0.0", "bPickA": "@k.ReturnValue"})
+    g.n("r", "return", inp={"Value": "@v.ReturnValue"}); g.chain("entry", "r")
+    return fn(mu.GET_VALUE, graph=g)
+
+
+def settings_save_fn():
+    g = G()
+    # CreateSaveGameObject returns the class it was given (DeterminesOutputType)
+    g.call("mk", K_GS, "CreateSaveGameObject", inp={"SaveGameClass": classname(SG)})
+    g.get("gl", LIGHT_VAR); g.set("s", LIGHT_VAR, cls=SG, inp={"self": "@mk.ReturnValue", LIGHT_VAR: "@gl." + LIGHT_VAR})
+    g.call("sv", K_GS, "SaveGameToSlot", inp={"SaveGameObject": "@mk.ReturnValue", "SlotName": SLOT, "UserIndex": "0"})
+    g.chain("entry", "mk", "s", "sv")
+    return fn("Save", graph=g)
+
+
+def settings_push_fn():
+    """Every Pale Dragon in the level applies the setting (PD Apply Light)."""
+    g = G()
+    g.call("all", K_GS, "GetAllActorsOfClass", inp={"ActorClass": classname(WEAPON)})
+    g.foreach("fe", "@all.OutActors")
+    g.cast("cw", WEAPON, "@fe.Array Element", pure=False, miss="ignore")
+    g.call("ap", classname(WEAPON), APPLY, inp={"self": "@cw.AsWeapon_PD_PaleDragon"})
+    g.chain("entry", "all", "fe"); g.chain("fe", "cw", "ap")
+    return fn("Push", graph=g)
+
+
+def settings_events():
+    """BeginPlay: the saved setting (SG_PD), then pushed (a gun drawn before the loader spawned this actor). On AltUI Changed:
+    WeaponLight from the page, saved, pushed."""
+    g = G()
+    g.event("bp", E_ACTOR, "ReceiveBeginPlay")
+    g.call("ex", K_GS, "DoesSaveGameExist", inp={"SlotName": SLOT, "UserIndex": "0"}); g.branch("bex", "@ex.ReturnValue")
+    g.call("ld", K_GS, "LoadGameFromSlot", inp={"SlotName": SLOT, "UserIndex": "0"})
+    g.cast("csg", SG, "@ld.ReturnValue", pure=False, miss="ignore")
+    g.get("lg", LIGHT_VAR, cls=SG); g.link("csg.AsSG_PD", "lg.self"); g.set("ls", LIGHT_VAR, inp={LIGHT_VAR: "@lg." + LIGHT_VAR})
+    g.self_("me")
+    g.call("p1", classname(SETTINGS), "Push", inp={"self": "@me.self"}); g.call("p2", classname(SETTINGS), "Push", inp={"self": "@me.self"})
+    g.chain("bp", "ex", "bex"); g.chain("bex:then", "ld", "csg", "ls", "p1"); g.chain("bex:else", "p2")
+    g.event("oc", mu.INTERFACE_CLASS, mu.ON_CHANGED)
+    g.call("k", K_MATH, "EqualEqual_NameName", inp={"A": "@oc.Key", "B": LIGHT_KEY}); g.branch("bk", "@k.ReturnValue")
+    g.call("gt", K_MATH, "Greater_FloatFloat", inp={"A": "@oc.Value", "B": "0.5"}); g.set("so", LIGHT_VAR, inp={LIGHT_VAR: "@gt.ReturnValue"})
+    g.call("sv", classname(SETTINGS), "Save", inp={"self": "@me.self"}); g.call("p3", classname(SETTINGS), "Push", inp={"self": "@me.self"})
+    g.chain("oc", "bk"); g.chain("bk:then", "so", "sv", "p3")
+    return g
+
+
+def sig(f):
+    return {k: v for k, v in f.items() if k != "graph"}
+
+
+def settings_classes():
+    """First the two classes with signatures only (the gun and BP_PD_Settings call each other), then the save, then the graphs."""
+    light = [var(LIGHT_VAR, "bool", default="true")]   # default on: the game's behaviour until the player switches it off
+    actor = lambda fns, eg=None: blueprint(SETTINGS, E_ACTOR, interfaces=[mu.INTERFACE], variables=light, functions=fns, event_graph=eg)
+    sfns = [settings_value_fn(), settings_save_fn(), settings_push_fn()]
+    return [blueprint(SG, "/Script/Engine.SaveGame", variables=light),
+            actor([sig(f) for f in sfns]),
+            blueprint(WEAPON, GUN, variables=[var(LIT, "bool")], functions=[sig(light_on_fn()), sig(apply_fn())]),
+            actor(sfns, settings_events())]
+
+
+def tex(skin_id, suffix):
+    """The Unreal path of a skin texture: all of them sit with the gun (one pak = one mod = one folder)."""
+    name = "T_PD_%s_%s" % (skin_id, suffix)
+    return "%s/%s.%s" % (MOD, name, name)
+
+
+def skin_row(skin_id):
+    """Skin row names carry the PD_ prefix: AltUI keys skins by row name alone, across all weapon mods."""
+    return "PD_" + skin_id
+
+
+def skin_tables():
+    rows = {skin_row(s["id"]): dict(Weapon=ROW, Caption=s["caption"], MainTex=tex(s["id"], "D"), NormalTex=tex(s["id"], "N"),
+                          MetallicTex=tex(s["id"], "M"), Icon=tex(s["id"], "Tile")) for s in skins.SKINS if s["id"] != "Original"}
+    return [datatable(MOD+"/"+ws.TABLE_NAME,ws.STRUCT_PATH,rows=rows)]
+
+
+def page_tables():
+    # Mods-tab page: the skin (WeaponSkin, kept by AltUI itself in WeaponSkins) and the toggle "Weapon light", which
+    # BP_PD_Settings answers and keeps (spawned in every level by the Blueprint Loader's row)
+    return [datatable(MOD+"/"+mu.ENTRIES_TABLE, mu.ENTRY_STRUCT,
+                      rows={"PD_Skins": {"Caption": "Pale Dragon", "Actor": classname(SETTINGS), "Order": 0}}),
+            datatable(MOD+"/"+mu.FIELDS_TABLE, mu.FIELD_STRUCT,
+                      rows={"PD_Skin": {"Entry": "PD_Skins", "Key": ROW, "Type": "WeaponSkin", "Label": "Skin", "Order": 0,
+                                        "PicDefault": tex("Original", "Tile")},
+                            "PD_Light": {"Entry": "PD_Skins", "Key": LIGHT_KEY, "Type": "Toggle", "Label": "Weapon light", "Order": 1}}),
+            datatable(MOD+"/TKA_BlueprintLoader", BPL_STRUCT, rows={"PaleDragon": {"Actor Class": classname(SETTINGS)}})]
+
+
 def build():
     item = dict(Caption="Pale Dragon",Description="A silver double-barrel shotgun with ivory dragons on white lacquer. Holds two shells.",
                 Weight=180,IsConsumable=False,NumberOfPick=1,ItemClass="NewEnumerator3",Flag=2,Icon=ICON,
                 HyperBoxGroup="Weapon",Tag="None",ActorClass=classname(ITEM),InteractiveClass=classname(WEAPON),
                 UnequipWeapon=True,DefaultShortcutGroup=0,Price=920,Level=0)
-    gun = dict(Ammo="ShotgunAmmo",DefaultMagSize=2,Flag=1,AmmoBoxSize=30)
+    # Icon: the score screen (StatisticRow_Weapon) takes the weapon picture from this WeaponTable row, not from the gun
+    gun = dict(Ammo="ShotgunAmmo",DefaultMagSize=2,Flag=1,AmmoBoxSize=30,Icon=HUD_SPRITE)
     return [
         # Editor-only signatures. The game supplies the implementations.
-        blueprint(P_WEAPON,mode="augment",variables=[var("Weapon Damage","float")]),
+        blueprint(P_WEAPON,mode="augment",variables=[var("Weapon Damage","float"),var("Flashlight","object:"+FLASH)],
+                  functions=[fn(ICON_FN,outputs=[param("WeaponIcon",SPRITE)],pure=True),fn(HAS,outputs=[param("yes","bool")],pure=True),
+                             fn(TRY,inputs=TRY_IN,outputs=TRY_OUT),fn(ISVIS,outputs=[param("visible","bool")],pure=True)]),
+        blueprint(FLASH,mode="augment",functions=[fn(SETVIS,inputs=[param("visiible","bool")]),fn("Switch Power",inputs=TRY_IN),
+                                                  fn("Is Power On",outputs=[param("yes","bool")],pure=True)]),
         blueprint(P_GUN,mode="augment",functions=[fn(SHOW,inputs=VISIBLE),fn(RESET),fn(BALLISTIC,inputs=BALLISTIC_IN)]),
         # Declaring the shotgun's own Create Ballistic binds the parent call to Weapon_Shotgun_C (9 pellets + slug),
         # not to Weapon_Gun_Base_C (one bullet). Reset Default Attributes the shotgun does not override.
         blueprint(GUN,P_GUN,functions=[fn(BALLISTIC,inputs=BALLISTIC_IN,override=True)]),
         blueprint(PICKUP,P_PICKABLE_ACTOR),
-        blueprint(WEAPON,GUN,functions=[name_fn(),display(True),damage_fn(),loads_fn()]),
+        *settings_classes(),
+        blueprint(WEAPON,GUN,variables=[var(LIT,"bool")],functions=[name_fn(),icon_fn(),display(True),damage_fn(),loads_fn(),*weapon_light_fns()]),
         blueprint(ITEM,PICKUP,functions=[display(False)]),
         datatable(MOD+"/TKA_Mod_Table","/Game/Project/Tables/DLC_Struct",
                   rows={"PaleDragon":dict(Caption="Pale Dragon",Desc="A two-shot shotgun with carved ivory dragons",Version=.1,Tables=[])}),
         datatable(MOD+"/Mod_ExtraItemTable",P_ITEM_S,rows={ROW:item}),
-        datatable(MOD+"/Mod_ExtraWeaponTable",P_WEAPONTBL_S,rows={ROW:gun})]
+        datatable(MOD+"/Mod_ExtraWeaponTable",P_WEAPONTBL_S,rows={ROW:gun}),
+        *skin_tables(),
+        *page_tables()]
 
 
 if __name__=="__main__":
