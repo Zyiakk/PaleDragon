@@ -4,16 +4,17 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 tools = Path(os.environ["ALTUI_DEV"])/"scripts"
 sys.path[:0] = [str(tools),str(root/"assets"),str(root/"assets/gen")]
-from design import SOCKETS, SOCKET_ROT, game_space
+from design import SOCKETS, SOCKET_ROT, BARREL_SOCKETS, game_space, barrel_local
 from gen_paledragon import ROW, GUN, PICKUP, WEAPON, ITEM, SETTINGS, SG, LIGHT_KEY, skin_row
 from uasset_props import dump, read_summary
+import pd_anim as PA
 
 
 def verify(folder):
     import skins
     # a pak with one folder mounts at that folder, so the files come out flat
     gun = folder if (folder/"TKA_Mod_Table.uasset").exists() else next(p for p in folder.rglob("PaleDragon") if p.is_dir())
-    expected = {"TKA_Mod_Table","Mod_ExtraItemTable","Mod_ExtraWeaponTable","Mod_WeaponSkin","AltUI_Entries","AltUI_Fields","SM_PaleDragon","M_PD_Skin",
+    expected = {"TKA_Mod_Table","Mod_ExtraItemTable","Mod_ExtraWeaponTable","Mod_WeaponSkin","AltUI_Entries","AltUI_Fields","SM_PaleDragon","SM_PD_Barrels","SM_PD_Shell","M_PD_ShellHull","M_PD_ShellBrass","M_PD_Skin",
                 "T_PD_Icon","T_PD_Hud","SP_PD_Hud",Path(WEAPON).name,Path(ITEM).name,
                 Path(SETTINGS).name,Path(SG).name,"TKA_BlueprintLoader"} \
                | {"T_PD_%s_%s" % (s["id"], x) for s in skins.SKINS for x in ("D","N","M","Tile")}
@@ -25,7 +26,26 @@ def verify(folder):
         big = sum(p.stat().st_size for p in base.parent.glob(stem + ".u*"))
         assert big > 2_000_000, (stem, big)      # a 2048² BC1 with mips is ~2.8 MB; 1024² would be ~0.7 MB (M is 1024² on purpose)
     frows = dump(str(gun/"AltUI_Fields.uasset"))["AltUI_Fields"]["rows"]
-    assert set(frows) == {"PD_Skin", "PD_Light"}, list(frows)
+    assert set(frows) == {"PD_Skin", "PD_Light", "PD_Own", "PD_GiveGun", "PD_GiveAmmo"}, list(frows)
+    own = {k.split("_")[0]: v for k, v in frows["PD_Own"].items()}
+    assert own["Type"] == "Toggle" and own["Key"] == PA.OWN_KEY, own
+    # the animations (spec 2026-12-27): sequences A_PD_*, montages AM_PD_* in Mod/PaleDragon/Anim
+    from paledragon import poses as PO, anims as AN
+    anim = gun / "Anim"
+    want = {"A_PD_" + n for n, _, _ in PO.CLIPS} | {"AM_PD_" + n for n, _, _, _ in AN.MONTAGES}
+    have = {f.stem for f in anim.iterdir() if f.suffix == ".uasset"}
+    assert have == want, have ^ want
+    for name, slot, _, _ in AN.MONTAGES:
+        m = dump(str(anim / ("AM_PD_" + name + ".uasset")))
+        mp = m["AM_PD_" + name]["props"]
+        assert [t["SlotName"] for t in mp["SlotAnimTracks"]] == [slot], (name, mp["SlotAnimTracks"])
+        events = sorted(v["props"].get("Event") for k, v in m.items() if k.startswith("CharacterEvent_Notify_C"))
+        assert events == sorted(e for e, _ in AN.EVENTS[name]), (name, events)
+    fire = dump(str(anim / "A_PD_Fire.uasset"))["A_PD_Fire"]["props"]
+    assert "AAT_LocalSpaceBase" in str(fire.get("AdditiveAnimType")), fire.get("AdditiveAnimType")
+    for k in ("PD_GiveGun", "PD_GiveAmmo"):
+        b = {x.split("_")[0]: v for x, v in frows[k].items()}
+        assert b["Type"] == "Button" and b["Key"] == k[3:], b
     field = {k.split("_")[0]: v for k, v in frows["PD_Skin"].items()}
     assert field["Type"] == "WeaponSkin", field
     light = {k.split("_")[0]: v for k, v in frows["PD_Light"].items()}
@@ -38,6 +58,7 @@ def verify(folder):
     assert "BPI_AltUIMod_C" in {i[3] for i in simports}, "BP_PD_Settings without BPI_AltUIMod"
     assert {"Get AltUI Value", "Save", "Push"} <= {e[0] for e in sexports}, [e[0] for e in sexports]
     assert "PD Apply Light" in snames and LIGHT_KEY in snames
+    assert {"Got A Gun", "Put Item to Bag", "ShotgunAmmo", "GiveGun", "GiveAmmo"} <= set(snames), "page buttons"
     rows = dump(str(gun/"Mod_WeaponSkin.uasset"))["Mod_WeaponSkin"]["rows"]
     assert list(rows) == [skin_row(i) for i in others], list(rows)
     for i in others:
@@ -82,6 +103,14 @@ def verify(folder):
             assert {"Flashlight","Switch Power","Is Power On","PDLitWhenOff","GetActorOfClass"} <= set(names), "weapon light names"   # calls on the lamp go by name
             assert Path(SETTINGS).name+"_C" in {i[3] for i in imports}, "weapon light without BP_PD_Settings"
             assert "SP_PD_Hud" in {i[3] for i in imports}, "Get Weapon Icon without our sprite"
+            # own animations: the overrides and their parents (the shotgun's where it has one)
+            assert {"Get Animations for AnimBlueprint", "Get Player Montage", "Pump", "Reload", "New Mag Installed", PA.OWN, PA.FOLLOW,
+                    PA.TICK} <= {e[0] for e in exports}, [e[0] for e in exports]
+            for f_, cls in (("Get Player Montage", "Weapon_Shotgun_C"), ("Pump", "Weapon_Shotgun_C"), ("Reload", "Weapon_Shotgun_C"),
+                            ("New Mag Installed", "Weapon_Shotgun_C"), ("Get Animations for AnimBlueprint", "Weapon_Gun_Base_C")):
+                assert owner.get(f_) == cls, (f_, owner.get(f_))
+            assert {"AM_PD_Reload", "AM_PD_Fire", "A_PD_HoldAim", "SM_PD_Barrels", "SM_PD_Shell"} <= {i[3] for i in imports}, "own animation assets"
+            assert {"Hinge", "ChamberR", "ChamberL", "Prop_L", "bullet shell need eject"} <= set(names)
     data = dump(str(folder/"SM_PaleDragon.uasset"))
     assert data["BodySetup_0"]["props"].get("AggGeom")
     props = data["SM_PaleDragon"]["props"]
@@ -95,6 +124,12 @@ def verify(folder):
     for name,(p,y,r) in SOCKET_ROT.items():   # as the game's SM_Shotgun: the flashlight snaps to this socket
         got = tuple(round(turns[name].get(k,0)) % 360 for k in ("pitch","yaw","roll"))
         assert got==(p%360,y%360,r%360),(name,got)
+    bdata = dump(str(folder/"SM_PD_Barrels.uasset"))
+    bsock = {v["props"]["SocketName"]:v["props"]["RelativeLocation"] for v in bdata.values() if "SocketName" in v["props"]}
+    for name,pt in BARREL_SOCKETS.items():
+        assert all(abs(bsock[name].get(k,0)-v)<.01 for k,v in zip("xyz",game_space(barrel_local(pt)))),(name,bsock[name])
+    smats = {v["MaterialInterface"].split()[0].split(":")[-1] for v in dump(str(folder/"SM_PD_Shell.uasset"))["SM_PD_Shell"]["props"]["StaticMaterials"]}
+    assert smats=={"M_PD_ShellHull","M_PD_ShellBrass"},smats
     sprite = dump(str(folder/"SP_PD_Hud.uasset"))["SP_PD_Hud"]["props"]
     assert sprite.get("BakedSourceDimension")=={"x":266.0,"y":80.0},sprite.get("BakedSourceDimension")
     print("Pale Dragon verified",len(expected),"assets,",len(rows),"skin rows")

@@ -25,6 +25,16 @@ class PaleDragon(unittest.TestCase):
         self.assertEqual(item["ActorClass"],g.classname(g.ITEM))
         self.assertTrue(item["UnequipWeapon"])
 
+    def test_buttons_give_gun_and_shells(self):
+        rows = self.assets[g.MOD+"/AltUI_Fields"]["rows"]
+        self.assertEqual([rows["PD_"+k]["Type"] for k,_ in g.BUTTONS],["Button","Button"])
+        orders = [r["Order"] for r in rows.values()]
+        self.assertEqual(sorted(orders),list(range(len(rows))))
+        ev = self.assets[g.SETTINGS]["event_graph"]["nodes"]
+        self.assertIn("Got A Gun",[n.get("function") for n in ev])
+        put = next(n for n in ev if n.get("function")=="Put Item to Bag")
+        self.assertEqual((put["in"]["item name"],put["in"]["num"]),("ShotgunAmmo","30"))
+
     def test_two_shot_ammo(self):
         data = self.assets[g.MOD+"/Mod_ExtraWeaponTable"]["rows"][g.ROW]
         self.assertEqual((data["Ammo"],data["DefaultMagSize"]),("ShotgunAmmo",2))
@@ -80,7 +90,7 @@ class PaleDragon(unittest.TestCase):
         e = self.assets[g.MOD + "/" + mu.ENTRIES_TABLE]["rows"]
         self.assertEqual(e, {"PD_Skins": {"Caption": "Pale Dragon", "Actor": g.classname(g.SETTINGS), "Order": 0}})
         rows = self.assets[g.MOD + "/" + mu.FIELDS_TABLE]["rows"]
-        self.assertEqual(list(rows), ["PD_Skin", "PD_Light"])
+        self.assertEqual(list(rows), ["PD_GiveGun", "PD_GiveAmmo", "PD_Skin", "PD_Light", "PD_Own"])
         f = rows["PD_Skin"]
         self.assertEqual((f["Entry"], f["Key"], f["Type"], f["Label"]), ("PD_Skins", g.ROW, "WeaponSkin", "Skin"))
         self.assertEqual(f["PicDefault"], g.tex("Original", "Tile"))
@@ -97,13 +107,13 @@ class PaleDragon(unittest.TestCase):
         full = len(order) - 1 - order[::-1].index(g.SETTINGS)
         bp = g.build()[full]
         self.assertEqual(bp["interfaces"], [mu.INTERFACE])
-        self.assertEqual([(v["name"], v["type"], v.get("default")) for v in bp["variables"]], [(g.LIGHT_VAR, "bool", "true")])   # default on
+        self.assertEqual([(v["name"], v["type"], v.get("default")) for v in bp["variables"]], [(g.LIGHT_VAR, "bool", "true"), (g.PA.OWN_VAR, "bool", "true")])   # both default on
         self.assertEqual({f["name"] for f in bp["functions"]}, {mu.GET_VALUE, "Save", "Push"})
         ev = bp["event_graph"]["nodes"]
         self.assertIn(mu.ON_CHANGED, [n.get("name") for n in ev if n["kind"] == "event"])
         self.assertIn(g.LIGHT_KEY, [n.get("in", {}).get("B") for n in ev])
         sg = self.assets[g.SG]
-        self.assertEqual([(v["name"], v.get("default")) for v in sg["variables"]], [(g.LIGHT_VAR, "true")])
+        self.assertEqual([(v["name"], v.get("default")) for v in sg["variables"]], [(g.LIGHT_VAR, "true"), (g.PA.OWN_VAR, "true")])
         # classes before the tables that name them; the full settings actor after the gun's first pass (it calls PD Apply Light)
         self.assertLess(full, order.index(g.MOD + "/AltUI_Entries"))
         self.assertLess(order.index(g.WEAPON), full)

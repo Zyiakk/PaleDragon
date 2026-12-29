@@ -5,18 +5,22 @@ from mathutils import Matrix, Vector
 from math import sin, cos, pi
 root = os.path.abspath(os.path.join(os.path.dirname(__file__),'../..'))
 sys.path.insert(0,root+'/assets')
-from design import PALETTE
+from design import PALETTE, BARREL_X, HINGE, OPEN_DEG, CHAMBERS, SHELL_LEN, SHELL_R, SHELL_RIM_R, SHELL_HEAD_LEN
 out=root+'/build'
 os.makedirs(out,exist_ok=True)
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc=bpy.context.scene
-verts,faces,slots,smooth,in_dragon=[],[],[],[],[]
+verts,faces,slots,smooth,in_dragon,in_barrel=[],[],[],[],[],[]
 DRAGON=[False]   # True while dragon() builds: its faces are baked into build/maps/dragon.npy
+BARREL=[False]   # True while loft() builds a piece of the barrel group (design.BARREL_X)
+FORCE=[None]     # True / False: the next lofts go to that group whatever their start
+CHAMBER_FACES=[] # the chamber discs' faces: unwrapped on their own (together with the bores they bent the bores' islands)
 white,silver,ivory,steel,black,gold,jade=range(7)
 
 def face(indices,mat,soft=True):
     faces.append(indices)
     in_dragon.append(DRAGON[0])
+    in_barrel.append(BARREL[0])
     slots.append(mat)
     smooth.append(soft)
 
@@ -24,6 +28,8 @@ def loft(rings,mat,cap=True):
     """Rings counter-clockwise seen from the loft direction: faces point outward. mat: one zone or one per segment."""
     mats=mat if isinstance(mat,list) else [mat]*(len(rings)-1)
     n=len(rings[0])
+    # the break action: a loft starting at or beyond BARREL_X belongs to the barrel group (one piece = one loft, never split)
+    BARREL[0]=FORCE[0] if FORCE[0] is not None else min(v[0] for ring in rings for v in ring)>=BARREL_X
     offset=len(verts)
     for i,ring in enumerate(rings):
         verts.extend(tuple(a*.01 for a in v) for v in ring)
@@ -84,6 +90,13 @@ for s in (-1,1):
            (47,1.42,.65),(47,1.1,.51),(46.82,1.05,.48),(43,1.04,0),(42.99,.001,0)],[silver]*7+[black]*2,True)
     for x in (14.2,15,44.5):
         rings([(x,1.43,0),(x+.08,1.54,0),(x+.32,1.54,0),(x+.4,1.43,0)],gold if x==15 else steel)
+# chamber openings: a flat dark disc just behind each breech face, facing back (seen only with the gun broken open; closed it sits in
+# the receiver). One face, no rim: a thin rim band stretched its texels (tests/test_export.py Maps.test_uv_stretch)
+BARREL[0]=True
+for name,(cx,cy,cz) in CHAMBERS.items():
+    o=len(verts); verts.extend(((cx-.06)*.01,(cy+1.06*cos(2*pi*j/24))*.01,(cz+1.06*sin(2*pi*j/24))*.01) for j in range(24))
+    face(list(reversed(range(o,o+24))),black,False); CHAMBER_FACES.append(len(faces)-1)
+BARREL[0]=False
 body([(14,5.8,.45,.37),(44.8,5.81,.36,.33),(46.7,5.8,.29,.31)],steel)
 for x in range(17,45,3):
     body([(x,6.12,.35,.05),(x+.37,6.12,.35,.05)],silver)
@@ -187,6 +200,9 @@ for poly,slot,soft in zip(mesh.polygons,slots,smooth):
     poly.use_smooth=soft
 # per-face flag "dragon" (1 = built inside dragon()); bmesh keeps it through the hidden-face removal
 mesh.attributes.new('dragon','FLOAT','FACE').data.foreach_set('value',[float(f) for f in in_dragon])
+# per-face flag "barrel" (1 = the barrel group, SM_PD_Barrels): kept through the hidden-face removal like "dragon"
+mesh.attributes.new('barrel','FLOAT','FACE').data.foreach_set('value',[float(f) for f in in_barrel])
+mesh.attributes.new('chamber','FLOAT','FACE').data.foreach_set('value',[float(i in CHAMBER_FACES) for i in range(len(faces))])
 mesh.validate()
 import bmesh
 from mathutils.bvhtree import BVHTree
@@ -209,6 +225,7 @@ def check_and_drop_hidden(mesh):
     piece): end caps buried in the receiver, the butt plate rings, embedded tube ends. They can never be seen,
     only waste texture space and bake black AO."""
     bm=bmesh.new(); bm.from_mesh(mesh); bm.faces.ensure_lookup_table()
+    grp=bm.faces.layers.float.get('barrel'); group=lambda f: f[grp]>.5
     parts=pieces_of(bm); closed=[]
     for fs in parts:
         edges={e for f in fs for e in f.edges}
@@ -219,7 +236,7 @@ def check_and_drop_hidden(mesh):
         idx={v:i for i,v in enumerate(vs)}
         tree=BVHTree.FromPolygons([v.co for v in vs],[[idx[v] for v in f.verts] for f in fs])
         lo=Vector([min(v.co[k] for v in vs) for k in range(3)]); hi=Vector([max(v.co[k] for v in vs) for k in range(3)])
-        closed.append((set(f.index for f in fs),tree,lo,hi))
+        closed.append((set(f.index for f in fs),tree,lo,hi,group(fs[0])))
     dirs=[Vector(d).normalized() for d in ((.31,.52,.79),(-.67,.23,-.7),(.4,-.88,.25))]
     def inside(tree,p):
         votes=0
@@ -236,9 +253,10 @@ def check_and_drop_hidden(mesh):
         c=f.calc_center_median()
         pts=[c]+[v.co+(c-v.co)*.02 for v in f.verts]
         pts=[p+f.normal*5e-5 for p in pts]                   # just in front of the face
+        # only a solid of the face's own group hides it: barrels and receiver come apart when the gun is broken open
         def solid(p):
-            return any(lo.x<=p.x<=hi.x and lo.y<=p.y<=hi.y and lo.z<=p.z<=hi.z and f.index not in own and inside(tree,p)
-                       for own,tree,lo,hi in closed)
+            return any(g==group(f) and lo.x<=p.x<=hi.x and lo.y<=p.y<=hi.y and lo.z<=p.z<=hi.z and f.index not in own and inside(tree,p)
+                       for own,tree,lo,hi,g in closed)
         if all(solid(p) for p in pts):
             hidden.append(f); area[f.material_index]=area.get(f.material_index,0)+f.calc_area()
     total={}
@@ -257,11 +275,11 @@ from skins import SIZE
 # side with faces almost edge-on to the island's projection direction, which collapsed them to lines (texel rows that
 # repeat one position, horizontal streaks in every finish; tests/test_export.py Maps.test_uv_stretch). The small detail
 # zones keep 90 deg (fewer, larger islands, no visible stretch there).
-UNWRAP=((66,{white,silver,steel}),(90,{ivory,black,gold,jade}))
+UNWRAP=((66,{white,silver,steel},False),(90,{ivory,black,gold,jade},False))
 bpy.ops.object.mode_set(mode='EDIT')
-for angle,zones in UNWRAP:
-    bm=bmesh.from_edit_mesh(mesh)
-    for f in bm.faces: f.select_set(f.material_index in zones)
+for angle,zones,disc in UNWRAP+((90,{black},True),):   # the chamber discs last, on their own (CHAMBER_FACES)
+    bm=bmesh.from_edit_mesh(mesh); ch=bm.faces.layers.float['chamber']
+    for f in bm.faces: f.select_set(f.material_index in zones and (f[ch]>.5)==disc)
     bmesh.update_edit_mesh(mesh)
     bpy.ops.uv.smart_project(angle_limit=math.radians(angle),island_margin=.0012,area_weight=0.0,correct_aspect=True,scale_to_bounds=False)
 # each smart_project call scaled its own islands to the unit square: one texel density for all islands again
@@ -331,20 +349,68 @@ def attr(name):
 emit(attr('dragon'));                    bake('dragon',channels=1)
 emit(geo('Normal'));                     bake('nrm')
 emit(geo('Pointiness'));                 bake('curv',channels=1)
+# AO with the gun broken open: the breech faces, the receiver's front and the fore-end's rear are seen then and must not bake black
+# as the closed gun buries them; the closed gun hides those faces, so nothing visible loses its AO
+def turn_barrels(deg):
+    flags=mesh.attributes['barrel'].data
+    vs={v for p,fl in zip(mesh.polygons,flags) if fl.value>.5 for v in p.vertices}
+    h=Vector(HINGE)*.01; m=Matrix.Translation(h)@Matrix.Rotation(math.radians(deg),4,'Y')@Matrix.Translation(-h)
+    for i in vs: mesh.vertices[i].co=m@mesh.vertices[i].co
+    mesh.update()
+turn_barrels(OPEN_DEG)
 bake('ao',kind='AO',channels=1,samples=64)
+turn_barrels(-OPEN_DEG)
 # One slot for the game: all faces on material "Skin" (M_PD_Skin in Unreal); the zones stay in the .blend for the previews
 bpy.ops.wm.save_as_mainfile(filepath=out+'/PaleDragon.blend')
 skin=bpy.data.materials.new('Skin')
 mesh.materials.clear(); mesh.materials.append(skin)
 for poly in mesh.polygons: poly.material_index=0
 # Modelled with the muzzle along +X. The game's shotgun points its muzzle along Unreal +Y (Blender -Y),
-# so the exported mesh is turned a quarter to the right.
+# so the exported meshes are turned a quarter to the right. Two meshes (the break action): SM_PaleDragon (stock and receiver) and
+# SM_PD_Barrels (the barrel group, origin at the hinge); both keep the one UV atlas.
 TURN=Matrix.Rotation(-pi/2,4,'Z')
-mesh.transform(TURN)
-bpy.ops.export_scene.fbx(filepath=out+'/PaleDragon.fbx',use_selection=True,bake_space_transform=True,
-                         bake_anim=False,mesh_smooth_type='FACE',add_leaf_bones=False)
-mesh.transform(TURN.inverted())
+def export_part(path,barrels):
+    me=mesh.copy(); ob=bpy.data.objects.new(os.path.basename(path),me); sc.collection.objects.link(ob)
+    bm=bmesh.new(); bm.from_mesh(me); fl=bm.faces.layers.float['barrel']
+    bmesh.ops.delete(bm,geom=[f for f in bm.faces if (f[fl]>.5)!=barrels],context='FACES'); bm.to_mesh(me); bm.free()
+    if barrels: me.transform(Matrix.Translation(-Vector(HINGE)*.01))
+    me.transform(TURN)
+    for o in sc.objects: o.select_set(o is ob)
+    bpy.context.view_layer.objects.active=ob
+    bpy.ops.export_scene.fbx(filepath=path,use_selection=True,bake_space_transform=True,bake_anim=False,mesh_smooth_type='FACE',add_leaf_bones=False)
+    print('PART %s %d faces'%(os.path.basename(path),len(me.polygons)))
+    bpy.data.objects.remove(ob,do_unlink=True); bpy.data.meshes.remove(me)
+export_part(out+'/PaleDragon.fbx',False)
+export_part(out+'/PD_Barrels.fbx',True)
+bpy.context.view_layer.objects.active=obj; obj.select_set(True)
 print('PALE DRAGON',len(verts),'vertices',len(faces),'faces')
+# the shell (12 gauge, own model): red ribbed hull with a folded crimp, brass head with rim and primer; origin at the head's rim face,
+# axis along modelling +X, turned like the gun. Two slots: Hull, Brass (own plain materials in the editor, not the skin atlas)
+def shell():
+    sv,sf,sm=[],[],[]
+    def ring_loft(profile,mat,n=24):
+        o=len(sv)
+        for x,r in profile: sv.extend((x*.01,r*cos(2*pi*j/n)*.01,r*sin(2*pi*j/n)*.01) for j in range(n))
+        for i in range(1,len(profile)):
+            for j in range(n):
+                a=o+(i-1)*n+j; b=o+(i-1)*n+(j+1)%n; sf.append((a,b,b+n,a+n)); sm.append(mat)
+        sf.append(tuple(reversed(range(o,o+n)))); sm.append(mat); sf.append(tuple(range(len(sv)-n,len(sv)))); sm.append(mat)
+    L,R,RR,H=SHELL_LEN,SHELL_R,SHELL_RIM_R,SHELL_HEAD_LEN
+    ring_loft([(0,.3),(0,RR),(.12,RR),(.16,R+.02),(H,R+.02),(H+.02,R)],1)          # brass: rim, head (primer = the small rear cap)
+    ring_loft([(H,R-.01),(L-.35,R),(L-.1,R*.93),(L,R*.55),(L,.001)],0)                # hull with the folded crimp
+    me=bpy.data.meshes.new('SM_PD_Shell'); me.from_pydata(sv,[],sf); me.update()
+    for nm,col in (('Hull',(.55,.03,.02,1)),('Brass',(.8,.6,.25,1))):
+        m=bpy.data.materials.new(nm); m.diffuse_color=col; me.materials.append(m)
+    for p,k in zip(me.polygons,sm): p.material_index=k; p.use_smooth=True
+    me.validate(); me.transform(TURN)
+    ob=bpy.data.objects.new('SM_PD_Shell',me); sc.collection.objects.link(ob)
+    for o in sc.objects: o.select_set(o is ob)
+    bpy.context.view_layer.objects.active=ob
+    bpy.ops.export_scene.fbx(filepath=out+'/PD_Shell.fbx',use_selection=True,bake_space_transform=True,bake_anim=False,mesh_smooth_type='FACE',add_leaf_bones=False)
+    bpy.data.objects.remove(ob,do_unlink=True)
+shell()
+bpy.context.view_layer.objects.active=obj
+for o in sc.objects: o.select_set(o is obj)
 # raw side view for the HUD sprite (tools/hud_icon.py makes the white silhouette): muzzle left as in the game's sprites
 sc.render.engine='BLENDER_WORKBENCH'
 sc.render.film_transparent=True

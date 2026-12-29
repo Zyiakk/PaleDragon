@@ -2,7 +2,7 @@
 import os, sys, unreal
 W = os.environ["PALEDRAGON_DEV"]
 sys.path.insert(0, os.path.join(W,"assets"))
-from design import SOCKETS, SOCKET_ROT, game_space
+from design import SOCKETS, SOCKET_ROT, BARREL_SOCKETS, game_space, barrel_local
 import skins
 ROOT = "/Game/Mod/PaleDragon"
 AT = unreal.AssetToolsHelpers.get_asset_tools()
@@ -59,7 +59,7 @@ d.set_editor_property("generate_lightmap_u_vs", False)
 d.set_editor_property("combine_meshes", True)
 d.set_editor_property("normal_import_method",unreal.FBXNormalImportMethod.FBXNIM_IMPORT_NORMALS)
 HUD_W, HUD_H = 266, 80   # the game's weapon sprites (icon_hk416 266 x 80)
-AT.import_asset_tasks([task("PaleDragon.fbx","SM_PaleDragon",ui),task("Icon.png","T_PD_Icon"),task("T_PD_Hud.png","T_PD_Hud")]
+AT.import_asset_tasks([task("PaleDragon.fbx","SM_PaleDragon",ui),task("PD_Barrels.fbx","SM_PD_Barrels",ui),task("PD_Shell.fbx","SM_PD_Shell",ui),task("Icon.png","T_PD_Icon"),task("T_PD_Hud.png","T_PD_Hud")]
                       + [tex_task(s["id"], x) for s in skins.SKINS for x in ("D","N","M","Tile")])
 for s in skins.SKINS:
     for suffix, comp, srgb in (("D", TS.TC_DEFAULT, True), ("N", TS.TC_NORMALMAP, False), ("M", TS.TC_MASKS, False), ("Tile", TS.TC_EDITOR_ICON, True)):
@@ -85,16 +85,46 @@ sprite.set_editor_property("source_uv",unreal.Vector2D(0,0))
 sprite.set_editor_property("source_dimension",unreal.Vector2D(HUD_W,HUD_H))
 sprite.set_editor_property("pixels_per_unreal_unit",1.0)
 assert EAL.save_loaded_asset(sprite,only_if_is_dirty=False)
-mesh = EAL.load_asset(ROOT+"/SM_PaleDragon")
-names = [str(x.material_slot_name) for x in mesh.static_materials]
-unreal.log_warning("EDTEST slots %s" % names)
-assert names == ["Skin"], names
-mesh.set_material(0, skin_material())
-for name,point in SOCKETS.items():
-    socket = unreal.StaticMeshSocket(mesh)
-    socket.set_editor_property("socket_name",name)
-    socket.set_editor_property("relative_location",unreal.Vector(*game_space(point)))
-    socket.set_editor_property("relative_rotation",unreal.Rotator(pitch=SOCKET_ROT.get(name,(0,0,0))[0],yaw=SOCKET_ROT.get(name,(0,0,0))[1],roll=SOCKET_ROT.get(name,(0,0,0))[2]))
-    mesh.add_socket(socket)
-assert EAL.save_loaded_asset(mesh)
+def plain_material(name, color, metal, rough):
+    """A constant-colour material (the shell's hull and brass)."""
+    m = AT.create_asset(name, ROOT, unreal.Material, unreal.MaterialFactoryNew())
+    c = MEL.create_material_expression(m, unreal.MaterialExpressionConstant3Vector, -400, 0)
+    c.set_editor_property("constant", unreal.LinearColor(*color, 1.0))
+    assert MEL.connect_material_property(c, "", P.MP_BASE_COLOR)
+    for v, prop, y in ((metal, P.MP_METALLIC, 200), (rough, P.MP_ROUGHNESS, 300)):
+        k = MEL.create_material_expression(m, unreal.MaterialExpressionConstant, -400, y); k.set_editor_property("r", v)
+        assert MEL.connect_material_property(k, "", prop)
+    MEL.recompile_material(m); assert EAL.save_loaded_asset(m); return m
+
+
+def sockets(mesh, points, place):
+    for name,point in points.items():
+        socket = unreal.StaticMeshSocket(mesh)
+        socket.set_editor_property("socket_name",name)
+        socket.set_editor_property("relative_location",unreal.Vector(*game_space(place(point))))
+        socket.set_editor_property("relative_rotation",unreal.Rotator(pitch=SOCKET_ROT.get(name,(0,0,0))[0],yaw=SOCKET_ROT.get(name,(0,0,0))[1],roll=SOCKET_ROT.get(name,(0,0,0))[2]))
+        mesh.add_socket(socket)
+
+
+skin = skin_material()
+# the receiver (SM_PaleDragon) and the barrel group (SM_PD_Barrels, origin at the hinge): one material, one atlas
+for name, points, place in (("SM_PaleDragon", SOCKETS, lambda p: p), ("SM_PD_Barrels", BARREL_SOCKETS, barrel_local)):
+    mesh = EAL.load_asset(ROOT+"/"+name)
+    names = [str(x.material_slot_name) for x in mesh.static_materials]
+    unreal.log_warning("EDTEST slots %s %s" % (name, names))
+    assert names == ["Skin"], names
+    mesh.set_material(0, skin)
+    sockets(mesh, points, place)
+    assert EAL.save_loaded_asset(mesh)
+shell = EAL.load_asset(ROOT+"/SM_PD_Shell")
+names = [str(x.material_slot_name) for x in shell.static_materials]
+unreal.log_warning("EDTEST slots SM_PD_Shell %s" % names)
+assert names == ["Hull", "Brass"], names
+shell.set_material(0, plain_material("M_PD_ShellHull", (.42, .02, .015), 0.0, 0.45))
+shell.set_material(1, plain_material("M_PD_ShellBrass", (.8, .56, .22), 1.0, 0.3))
+assert EAL.save_loaded_asset(shell)
+# the break action turns SM_PD_Barrels by Roll (assets/gen/pd_anim.py ROLL_OPEN = +1): +roll must take the muzzle (+Y) down
+v = unreal.MathLibrary.greater_greater_vector_rotator(unreal.Vector(0, 1, 0), unreal.Rotator(roll=50.0, pitch=0.0, yaw=0.0))
+unreal.log_warning("EDTEST roll50 of +Y = %s" % v)
+assert v.z < -0.7, v
 unreal.log_warning("EDTEST PASS PaleDragon")

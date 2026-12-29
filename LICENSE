@@ -22,5 +22,5 @@ SOFTWARE.
 
 ---
 
-The cooked shader bytecode inside KillingEdge.pak is compiled by Unreal Engine from its own shaders and remains Epic's,
+The cooked shader bytecode inside PaleDragon.pak is compiled by Unreal Engine from its own shaders and remains Epic's,
 under the Unreal Engine EULA (https://www.unrealengine.com/eula). Everything else in this repository is MIT as above.

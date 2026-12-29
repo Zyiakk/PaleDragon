@@ -5,12 +5,27 @@ cd "$W"
 python3 -m unittest discover -s tests
 python3 scripts/verify_cooked.py build/PaleDragon.pak
 grep -q 'VERIFY OK' build/verify.log
-V=0.2.0
+V=0.3.0
 out=versions/$V
 mkdir -p "$out"
 sed -e "1s/\$/ $V/" -e "s#versions/$V/##g" -e "/^## Build/,\$d" README.md >"$out/README.md"
 sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' "$out/README.md"
 cat >"$out/CHANGELOG.md" <<'EOF2'
+# Pale Dragon 0.3.0
+
+Needs AltUI 3.5.0 or later and the Blueprint Loader, as before.
+
+* Own animations instead of the game's shotgun ones. Jodi holds Pale Dragon by the fore-end; before, her left hand sat
+  at the muzzle end where the game's shotgun has its pump.
+* Aiming, she brings the gun up to her cheek and looks over the barrels.
+* A shot only kicks, with no pumping.
+* Reloading breaks the gun open: the barrels drop, the spent shells slide out, she takes as many shells from her belt as
+  are missing, pushes them into the chambers and swings the gun shut.
+* Near a wall she raises the gun upright, also when she is not aiming (the game did this only while aiming).
+* New switch "Own animations" on the "Pale Dragon" page, on by default. Turned off, the gun uses the game's shotgun
+  animations again the next time she draws it.
+* Buttons "Get Pale Dragon" and "Get 30 shells" at the top of the "Pale Dragon" page.
+
 # Pale Dragon 0.2.0
 
 Needs AltUI 3.5.0 or later (was 3.0.0) and the Blueprint Loader.
